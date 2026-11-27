@@ -49,7 +49,7 @@ import threading
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from src.orchestrator import storage
+from src.orchestrator import budget_guard, storage
 from src.orchestrator.concurrency_limiter import ConcurrencyLimiter, ConcurrencyLimitExceeded
 from config import CONCURRENCY_CAP, PRICE_MOVE_REFRESH_PCT
 
@@ -246,6 +246,9 @@ def get_or_compute(ticker: str, compute_fn, portfolio: dict = None,
                     if not _price_moved_too_far(result, current_price):
                         return result, True, cached_at
 
+            # Count this fresh (cache-miss) analysis against the daily and
+            # monthly cap. Raises BudgetExceeded when a cap is reached.
+            budget_guard.reserve(1)
             result = compute_fn()
             cached_at = datetime.now(_ET)
             storage.save_analysis(ticker, window, portfolio_sig, result, cached_at)

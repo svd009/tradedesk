@@ -29,6 +29,7 @@ from src.orchestrator import screener
 from src.orchestrator.concurrency_limiter import ConcurrencyLimitExceeded
 from src.orchestrator import accuracy_tracker
 from src.orchestrator import storage
+from src.orchestrator import budget_guard
 from src.orchestrator.rate_limiter import get_user_bucket
 from src.evaluation.eval_framework import TradeDeskevaluator
 from src.data.market_data import get_price_history, get_fundamentals
@@ -1215,6 +1216,10 @@ if run_button or st.session_state.pop("auto_run_requested", False):
                 "🚦 We're at heavy traffic right now (too many analyses running at once). "
                 "Please try again in about 30 minutes."
             )
+        except budget_guard.BudgetExceeded:
+            status_container.empty()
+            progress_bar.empty()
+            st.error(budget_guard.USER_MESSAGE)
         except Exception as e:
             status_container.empty()
             progress_bar.empty()
@@ -1249,6 +1254,12 @@ if run_button or st.session_state.pop("auto_run_requested", False):
                 f"These don't match real, tradeable stocks: {', '.join(invalid)}. "
                 "Double-check the tickers before running the analysis."
             )
+            st.stop()
+
+        try:
+            budget_guard.reserve(len(portfolio_input))
+        except budget_guard.BudgetExceeded:
+            st.error(budget_guard.USER_MESSAGE)
             st.stop()
 
         with st.spinner("Analyzing portfolio..."):

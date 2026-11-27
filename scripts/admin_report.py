@@ -16,7 +16,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.orchestrator import storage  # noqa: E402
+from config import DAILY_FRESH_ANALYSIS_CAP, MONTHLY_FRESH_ANALYSIS_CAP  # noqa: E402
+from src.orchestrator import budget_guard, storage  # noqa: E402
 
 
 def main():
@@ -26,6 +27,10 @@ def main():
     print(f"Fresh analyses run : {stats.get('total_analyses', 0)}")
     if stats.get("most_popular"):
         print("Most analysed      : " + ", ".join(f"{t} ({n})" for t, n in stats["most_popular"][:5]))
+
+    today, month = budget_guard.status()
+    print(f"Fresh analyses today      : {today} (daily cap {DAILY_FRESH_ANALYSIS_CAP or 'off'})")
+    print(f"Fresh analyses this month : {month} (monthly cap {MONTHLY_FRESH_ANALYSIS_CAP or 'off'})")
 
     flagged = [a for a in storage.get_flagged_analyses()]
     print(f"\n== Flagged by automatic checks ({len(flagged)}) ==")

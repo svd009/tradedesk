@@ -126,6 +126,12 @@ RATE_LIMIT_REFILL_SECONDS_PER_TOKEN = 600
 # simultaneous load). Not required at current traffic, built primarily
 # as a system-design learning piece — see src/orchestrator/concurrency_limiter.py.
 CONCURRENCY_CAP = 10
+
+# Spending cap: how many FRESH analyses (cache misses) the whole app may run
+# per day and per month, across every visitor and every host combined.
+# Cached results never count. 0 turns a cap off. See budget_guard.py.
+DAILY_FRESH_ANALYSIS_CAP = int(os.getenv("DAILY_FRESH_ANALYSIS_CAP", "30"))
+MONTHLY_FRESH_ANALYSIS_CAP = int(os.getenv("MONTHLY_FRESH_ANALYSIS_CAP", "400"))
 SEC_FILING_CHARS      = 8000   # max chars to extract from SEC filings
 
 # ── Cache freshness ───────────────────────────────────────────────────────────
