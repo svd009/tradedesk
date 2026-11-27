@@ -14,6 +14,7 @@ RUN pip install --upgrade pip \
     && pip install -r requirements.txt
 
 COPY --chown=app:app . .
+RUN mkdir -p /app/reports && chown -R app:app /app
 USER app
 
 EXPOSE 8501

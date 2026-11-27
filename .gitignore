@@ -31,3 +31,8 @@ Thumbs.db
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local secret files (never commit)
+.env.*
+!.env.example
+*.local.json
