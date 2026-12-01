@@ -42,6 +42,10 @@ class BaseAgent:
 
     SYSTEM_PROMPT = ""
     TOOLS = []
+    # Output cap for this agent's calls. None uses MAX_TOKENS_SUBAGENT from
+    # config. You only pay for tokens actually generated, so a higher cap
+    # costs nothing unless the model needs the room.
+    MAX_OUTPUT_TOKENS = None
     agent_name = "BaseAgent"
 
     def __init__(self, executor: MarketToolExecutor):
@@ -92,6 +96,7 @@ class BaseAgent:
                 messages=messages,
                 system=self.SYSTEM_PROMPT,
                 tools=tools if tools else None,
+                max_tokens=self.MAX_OUTPUT_TOKENS,
             )
             self._record_usage(response)
 
@@ -127,6 +132,8 @@ class BaseAgent:
 
             # ── Final answer ──────────────────────────────────────
             else:
+                if response.stop_reason == "max_tokens":
+                    print(f"  [agents] {type(self).__name__} hit its output cap; the answer may be cut off")
                 return "".join(
                     block.text for block in response.content
                     if hasattr(block, "text")
@@ -160,6 +167,7 @@ class BaseAgent:
             }],
             system=self.SYSTEM_PROMPT,
             tools=None,  # no tools: forces a text answer, can't loop further
+            max_tokens=self.MAX_OUTPUT_TOKENS,
         )
         self._record_usage(fallback_response)
         return "".join(
@@ -192,8 +200,46 @@ class BaseAgent:
         right after its tool loop, so it is the one shared place to do it).
         """
         result = self._parse_json_text(raw)
+        if result.get("parse_error") and raw and raw.strip():
+            result = self._repair_json(raw) or result
         result["_usage"] = {**self.usage, "model": self.client.model_id_for("fast")}
         return result
+
+    def _repair_json(self, raw: str):
+        """
+        One cheap retry when an answer isn't valid JSON. The usual causes are
+        an unescaped quote inside a string (a headline like: says "record
+        demand") or an answer cut off by the output cap. The model is shown
+        its own answer and asked for the same content as one valid object.
+        Returns the parsed dict, or None if the retry fails too.
+        """
+        try:
+            response = self.client.create_message(
+                model="fast",
+                messages=[{
+                    "role": "user",
+                    "content": "Your previous answer was not valid JSON, so it could not be read.\n\n"
+                               "<previous_answer>\n" + raw[:12000] + "\n</previous_answer>\n\n"
+                               "Return the same analysis as ONE valid JSON object in the exact format from "
+                               "your system prompt. Escape any double quotes inside string values, keep "
+                               "strings short, and if the answer was cut off, finish the remaining fields "
+                               "briefly (use null if unknown). Return only the JSON object, nothing else.",
+                }],
+                system=self.SYSTEM_PROMPT,
+                tools=None,
+                max_tokens=max(self.MAX_OUTPUT_TOKENS or 0, 2500),
+            )
+            self._record_usage(response)
+            fixed_raw = "".join(getattr(b, "text", "") for b in response.content if getattr(b, "type", "") == "text")
+            fixed = self._parse_json_text(fixed_raw)
+            if fixed.get("parse_error"):
+                print(f"  [agents] {type(self).__name__} JSON repair failed too")
+                return None
+            print(f"  [agents] {type(self).__name__} answer repaired into valid JSON")
+            return fixed
+        except Exception as e:
+            print(f"  [agents] {type(self).__name__} JSON repair call failed: {type(e).__name__}: {str(e)[:200]}")
+            return None
 
     def _parse_json_text(self, raw: str) -> dict:
         """

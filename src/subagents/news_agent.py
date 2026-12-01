@@ -66,6 +66,9 @@ class NewsAgent(BaseAgent):
     SYSTEM_PROMPT = NEWS_SYSTEM_PROMPT
     TOOLS = NEWS_TOOLS
     agent_name = "NewsAgent"
+    # News answers carry several event descriptions, so they need more room
+    # than the default 1,500-token cap; a cut-off answer is unreadable JSON.
+    MAX_OUTPUT_TOKENS = 3000
 
     def run(self, ticker: str, company_name: str = "", verbose: bool = True) -> dict:
         if verbose:
@@ -90,7 +93,9 @@ two broader queries instead of run separately.
 </search_instructions>
 
 Return structured JSON as specified in your system prompt.
-Do not include markdown fences. Return only the JSON object.
+Do not include markdown fences. Return only the JSON object, with no text
+before or after it. Paraphrase events in your own words (under 15 words each)
+instead of copying headlines, so no quotation marks appear inside strings.
 """
         raw = self._run_loop(user_message, use_web_search=False, verbose=verbose)
         result = self._parse_json(raw)
