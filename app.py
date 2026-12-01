@@ -131,6 +131,12 @@ with st.sidebar:
             key="_company_search_select",
             on_change=_apply_company_selection,
             label_visibility="collapsed",
+            # "contains" instead of the default fuzzy match: fuzzy let "Joby"
+            # match "Jacobs Solutions" (J-o-b-s) and rank it first.
+            filter_mode="contains",
+            # Show the ticker too, so the pick is visible before pressing Enter
+            # and typing a ticker ("JOBY") also finds the company.
+            format_func=lambda name: f"{name} ({COMPANY_TO_TICKER[name]})",
         )
 
         # A form so pressing Enter in the ticker field submits.
