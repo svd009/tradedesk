@@ -13,6 +13,8 @@ Why a custom search tool rather than Claude's native web_search?
   degradation to training-data guesses when running on Bedrock.
 """
 
+from datetime import datetime
+
 from src.subagents.base_agent import BaseAgent
 from src.mcp_server.market_tools import MarketToolExecutor, TOOL_SCHEMAS
 
@@ -70,15 +72,16 @@ class NewsAgent(BaseAgent):
             print(f"\n  [SA1 NewsAgent] Scanning news for {ticker}...")
 
         name = company_name or ticker
+        year = datetime.now().year  # keep searches current, not a hardcoded year
         user_message = f"""
 <task>Analyze the current news and sentiment environment for {name} ({ticker}).</task>
 
 <search_instructions>
 Call search_market_news exactly 2 times, no more — but make each query broad
 enough to surface multiple angles at once, don't narrow scope just to hit 2:
-1. "{ticker} {name} earnings results analyst rating 2025" (covers both
+1. "{ticker} {name} earnings results analyst rating {year}" (covers both
    quarterly results AND analyst upgrades/downgrades in one search)
-2. "{name} product announcement risk factors outlook 2025" (covers both
+2. "{name} product announcement risk factors outlook {year}" (covers both
    strategic/product news AND risk factors in one search)
 
 Two searches, but the same four topics as before — earnings, analyst

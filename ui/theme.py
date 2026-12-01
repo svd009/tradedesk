@@ -122,7 +122,7 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
 }}
 
 .block-container {{
-    max-width: 1240px;
+    max-width: 1360px;
     padding-top: 2.4rem;
     padding-bottom: 4rem;
 }}
@@ -210,6 +210,19 @@ input::placeholder, textarea::placeholder {{ color: {t['faint']} !important; -we
 [data-testid="stCheckbox"] label:not([data-selected="true"]) > div:first-of-type:has(> div) {{
     background: {t['border_strong']} !important;
 }}
+
+/* "Press Enter to submit form" hint that sits over the ticker you type */
+[data-testid="InputInstructions"] {{ display: none !important; }}
+
+/* Top-right ⋮ menu: themed, and without the "Made with Streamlit" line */
+[data-testid="stMainMenuPopover"], [data-testid="stMainMenuPopover"] > div {{
+    background: {t['surface']} !important; border: 1px solid {t['border']} !important;
+    border-radius: 12px !important; box-shadow: {t['shadow']} !important;
+}}
+[data-testid="stMainMenuList"] {{ background: transparent !important; }}
+[data-testid="stMainMenuList"] button, [data-testid="stMainMenuItemLabel"] {{ color: {t['text']} !important; background: transparent !important; }}
+[data-testid="stMainMenuList"] button:hover {{ background: {t['accent_soft']} !important; }}
+[data-testid="stMainMenuList"] ~ div {{ display: none !important; }}
 
 /* Dropdown menus render in a portal at the end of <body> */
 [data-baseweb="popover"] > div, [data-baseweb="popover"] ul, [role="listbox"] {{
@@ -326,9 +339,11 @@ iframe {{ color-scheme: {t['name']}; }}
 .td-pill.hold {{ background: {t['hold_soft']}; color: {t['hold']}; }}
 
 .td-verdict-row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
-.td-stat-pair {{ display:flex; gap: 22px; margin-top: 18px; }}
+.td-stat-pair {{ display:flex; gap: 16px; margin-top: 14px; }}
 .td-stat-pair .k {{ font-size: 12px; color: {t['muted']}; }}
-.td-stat-pair .v {{ font-family: {SERIF}; font-size: 28px; color: {t['text']}; line-height: 1.1; }}
+.td-stat-pair .v {{ font-family: {SERIF}; font-size: 25px; color: {t['text']}; line-height: 1.1; }}
+.td-verdict {{ padding: 16px 16px 14px 16px; }}
+.td-verdict .td-signal {{ font-size: 13px; padding: 5px 0; }}
 .td-bar {{ height: 4px; border-radius: 4px; background: {t['surface2']}; overflow: hidden; margin-top: 6px; }}
 .td-bar > div {{ height: 100%; background: {t['accent']}; border-radius: 4px; }}
 

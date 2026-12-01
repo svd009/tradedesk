@@ -170,19 +170,28 @@ def _score_performance(price_data: dict) -> tuple:
     -15-0%      → 3-4
     <-15%       → 0-2
     """
-    pct_change = price_data.get("price_change_pct")
+    # 1-year return (252 trading days). price_change_pct covers the whole
+    # fetched window (~20 months), which overstated or understated
+    # "performance" depending on where that window happened to start.
+    closes = [c for c in (price_data.get("closes") or []) if isinstance(c, (int, float))]
+    if len(closes) >= 200 and closes[-min(252, len(closes))] > 0:
+        base = closes[-min(252, len(closes))]
+        pct_change = (closes[-1] - base) / base * 100
+    else:
+        pct_change = price_data.get("price_change_pct")
     if not isinstance(pct_change, (int, float)):
         return None, "Price history unavailable"
 
+    r = f"{pct_change:+.0f}% over 1 year"
     if pct_change > 40:
-        return _clamp(9 + min(1, (pct_change - 40) / 40)), "Strong price performance"
+        return _clamp(9 + min(1, (pct_change - 40) / 40)), f"Strong, {r}"
     if pct_change > 15:
-        return _clamp(7 + (pct_change - 15) / 25), "Good price performance"
+        return _clamp(7 + (pct_change - 15) / 25), f"Good, {r}"
     if pct_change > 0:
-        return _clamp(5 + pct_change / 15), "Modest gains"
+        return _clamp(5 + pct_change / 15), f"Modest gains, {r}"
     if pct_change > -15:
-        return _clamp(3 + (pct_change + 15) / 15), "Modest decline"
-    return _clamp(max(0, 2 + (pct_change + 15) / 15)), "Significant decline"
+        return _clamp(3 + (pct_change + 15) / 15), f"Modest decline, {r}"
+    return _clamp(max(0, 2 + (pct_change + 15) / 15)), f"Significant decline, {r}"
 
 
 def compute_scorecard(fundamentals: dict, price_data: dict) -> dict:
@@ -251,19 +260,19 @@ def compute_reverse_fair_value(fundamentals: dict) -> dict:
 
     if gap_pct > 15:
         interpretation = (
-            f"The price already assumes ~{implied_growth_pct:.0f}% growth, well above the "
+            f"By the PEG = 1 rule of thumb, the price assumes ~{implied_growth_pct:.0f}% growth, well above the "
             f"~{actual_growth_pct:.0f}% the company is currently delivering — the market is "
             f"betting on an acceleration that hasn't shown up in the numbers yet."
         )
     elif gap_pct < -15:
         interpretation = (
             f"The company is growing at ~{actual_growth_pct:.0f}%, well above the ~{implied_growth_pct:.0f}% "
-            f"the current price seems to assume — the price may not be giving the business "
+            f"the current price implies by the PEG = 1 rule of thumb, so the price may not be giving the business "
             f"full credit for its actual growth."
         )
     else:
         interpretation = (
-            f"The price assumes ~{implied_growth_pct:.0f}% growth, roughly in line with the "
+            f"By the PEG = 1 rule of thumb, the price assumes ~{implied_growth_pct:.0f}% growth, roughly in line with the "
             f"~{actual_growth_pct:.0f}% the company is actually delivering."
         )
 

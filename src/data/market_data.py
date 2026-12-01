@@ -281,16 +281,27 @@ def _fetch_fundamentals(ticker: str) -> dict:
         stock = yf.Ticker(ticker)
         info = stock.info
 
-        # Pull earnings history if available
+        # Pull earnings history if available. Newer yfinance keeps the
+        # quarter-end date in the index (not a "period" column), and Yahoo's
+        # surprisePercent is a fraction (0.039 = 3.9%), so the surprise is
+        # computed here from actual vs. estimate, as a plain percent.
         earnings_df = stock.earnings_history
         recent_earnings = []
         if earnings_df is not None and not earnings_df.empty:
-            for _, row in earnings_df.head(4).iterrows():
+            earnings_df = earnings_df.sort_index(ascending=False)  # newest first
+            for idx, row in earnings_df.head(4).iterrows():
+                est = row.get("epsEstimate")
+                act = row.get("epsActual")
+                est = None if est is None or pd.isna(est) else float(est)
+                act = None if act is None or pd.isna(act) else float(act)
+                surprise = (round((act - est) / abs(est) * 100, 2)
+                            if est not in (None, 0) and act is not None else None)
+                period = idx.strftime("%Y-%m-%d") if hasattr(idx, "strftime") else str(row.get("period", idx))
                 recent_earnings.append({
-                    "period": str(row.get("period", "")),
-                    "eps_estimate": row.get("epsEstimate"),
-                    "eps_actual": row.get("epsActual"),
-                    "surprise_pct": row.get("surprisePercent"),
+                    "period": period,
+                    "eps_estimate": est,
+                    "eps_actual": act,
+                    "surprise_pct": surprise,
                 })
 
         return {
@@ -301,7 +312,7 @@ def _fetch_fundamentals(ticker: str) -> dict:
             "market_cap_b": round(info.get("marketCap", 0) / 1e9, 2),
             "pe_ratio": info.get("trailingPE"),
             "forward_pe": info.get("forwardPE"),
-            "peg_ratio": info.get("pegRatio"),
+            "peg_ratio": info.get("pegRatio") or info.get("trailingPegRatio"),
             "price_to_book": info.get("priceToBook"),
             "price_to_sales": info.get("priceToSalesTrailing12Months"),
             "revenue_growth_yoy": info.get("revenueGrowth"),
@@ -378,5 +389,64 @@ def get_sector_performance(ticker: str) -> dict:
             "error": None,
         }
 
+    except Exception as e:
+        return {"ticker": ticker, "error": str(e)}
+
+
+# ── Intraday bars for the chart's 1D and 1W views ──────────────────────────
+# Kept separate from get_price_history (daily bars) because the agents and
+# indicators all work on daily data; intraday is only for the chart.
+_INTRADAY = {
+    "1D": {"period": "5d", "interval": "5m", "last_day_only": True},
+    "1W": {"period": "5d", "interval": "30m", "last_day_only": False},
+}
+_INTRADAY_TTL_SECONDS = 120
+
+
+def get_intraday_history(ticker: str, span: str) -> dict:
+    """
+    Intraday OHLCV bars for span "1D" (5-minute bars, latest session) or
+    "1W" (30-minute bars, last 5 sessions). Times are UNIX seconds shifted
+    to the exchange's local clock, so the chart's axis reads in market time
+    (e.g. 9:30 to 16:00 for US stocks). Cached for 2 minutes.
+    """
+    key = f"intraday:{ticker}:{span}"
+    now = time.time()
+    hit = _cache.get(key)
+    if hit and (now - hit[0]) < _INTRADAY_TTL_SECONDS:
+        return hit[1]
+    value = _with_retry(lambda: _fetch_intraday(ticker, span), ticker)
+    if not value.get("error"):
+        _cache[key] = (now, value)
+    return value
+
+
+def _fetch_intraday(ticker: str, span: str) -> dict:
+    cfg = _INTRADAY.get(span)
+    if not cfg:
+        return {"ticker": ticker, "error": f"Unknown span {span}"}
+    try:
+        hist = yf.Ticker(ticker).history(period=cfg["period"], interval=cfg["interval"],
+                                         auto_adjust=False, prepost=False)
+        hist = hist.dropna(subset=["Close"]) if not hist.empty else hist
+        if hist.empty:
+            return {"ticker": ticker, "error": f"No data found (intraday) for {ticker}"}
+        if cfg["last_day_only"]:
+            last_day = hist.index[-1].date()
+            hist = hist[[ts.date() == last_day for ts in hist.index]]
+        times = []
+        for ts in hist.index:
+            offset = ts.utcoffset().total_seconds() if ts.utcoffset() is not None else 0
+            times.append(int(ts.timestamp() + offset))
+        return {
+            "ticker": ticker,
+            "dates": times,
+            "opens": [round(float(v), 2) for v in hist["Open"]],
+            "highs": [round(float(v), 2) for v in hist["High"]],
+            "lows": [round(float(v), 2) for v in hist["Low"]],
+            "closes": [round(float(v), 2) for v in hist["Close"]],
+            "volumes": hist["Volume"].fillna(0).astype(int).tolist(),
+            "error": None,
+        }
     except Exception as e:
         return {"ticker": ticker, "error": str(e)}

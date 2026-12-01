@@ -5,6 +5,8 @@ Evaluates the broader macro environment and sector positioning.
 Returns headwinds/tailwinds and peer relative performance.
 """
 
+from datetime import datetime
+
 from src.subagents.base_agent import BaseAgent
 from src.mcp_server.market_tools import TOOL_SCHEMAS
 
@@ -58,14 +60,15 @@ class MacroAgent(BaseAgent):
             print(f"\n  [SA4 MacroAgent] Analyzing macro context for {ticker}...")
 
         name = company_name or ticker
+        year = datetime.now().year  # keep searches current, not a hardcoded year
         user_message = f"""
 <task>Assess the macro and sector environment for {name} ({ticker}).</task>
 
 <instructions>
 1. Call get_sector_comparison("{ticker}") to get relative performance data
 2. Call search_market_news to assess current macro environment relevant to this company:
-   - Search: "current macro environment {ticker} sector outlook 2025"
-   - Search: "{name} competitive landscape sector trends 2025"
+   - Search: "current macro environment {ticker} sector outlook {year}"
+   - Search: "{name} competitive landscape sector trends {year}"
 3. Identify specific tailwinds and headwinds for this company given macro conditions
 </instructions>
 

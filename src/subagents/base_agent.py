@@ -141,24 +141,49 @@ class BaseAgent:
         # better than the signal going dark.
         if verbose:
             print(f"    [{self.agent_name}] ⚠ hit turn limit, forcing final answer from partial data")
+        # The final call goes out with NO tools, so it can't loop again. AWS
+        # Bedrock's Converse API rejects a request that has toolUse/toolResult
+        # blocks in the history but no toolConfig, which used to turn this
+        # fallback into an exception (the agent then showed as "not
+        # available"). So the gathered data is passed as plain text instead.
         fallback_response = self.client.create_message(
             model="fast",
-            messages=messages + [{
+            messages=[{
                 "role": "user",
-                "content": "You're out of tool calls. Answer now with your best "
-                            "assessment based on whatever data you've already gathered, "
-                            "in the exact JSON format from your system prompt. If some "
-                            "fields are genuinely unknown, use null rather than guessing, "
-                            "but still return complete, valid JSON.",
+                "content": user_message
+                    + "\n\n<gathered_data>\n" + self._transcript_of_tool_results(messages)
+                    + "\n</gathered_data>\n\n"
+                    + "You're out of tool calls. Answer now with your best assessment "
+                      "based only on the gathered data above, in the exact JSON format "
+                      "from your system prompt. If some fields are genuinely unknown, "
+                      "use null rather than guessing, but still return complete, valid JSON.",
             }],
             system=self.SYSTEM_PROMPT,
-            tools=None,  # no tools — forces a text answer, can't loop further
+            tools=None,  # no tools: forces a text answer, can't loop further
         )
         self._record_usage(fallback_response)
         return "".join(
             block.text for block in fallback_response.content
             if hasattr(block, "text")
         )
+
+    @staticmethod
+    def _transcript_of_tool_results(messages: list, per_result_chars: int = 4000) -> str:
+        """Plain-text copy of every tool call and its result so far."""
+        lines = []
+        for msg in messages:
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    text = block.get("content")
+                    text = text if isinstance(text, str) else json.dumps(text, default=str)
+                    lines.append(f"[tool result]\n{text[:per_result_chars]}")
+                elif getattr(block, "type", None) == "tool_use":
+                    lines.append(f"[tool call] {getattr(block, 'name', '')}"
+                                 f"({json.dumps(getattr(block, 'input', {}), default=str)[:300]})")
+        return "\n\n".join(lines) or "(no data was gathered)"
 
     def _parse_json(self, raw: str) -> dict:
         """
@@ -183,6 +208,12 @@ class BaseAgent:
             match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.DOTALL)
             if match:
                 text = match.group(1)
+        # Models sometimes add a sentence before or after the JSON object.
+        # Fall back to the outermost {...} span when the whole text isn't JSON.
+        if not text.startswith("{") and "{" in text and "}" in text:
+            text = text[text.index("{"): text.rindex("}") + 1]
+        elif text.startswith("{") and not text.endswith("}") and "}" in text:
+            text = text[: text.rindex("}") + 1]
         try:
             parsed = json.loads(text)
             if not isinstance(parsed, dict):

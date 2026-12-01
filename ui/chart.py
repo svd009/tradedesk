@@ -20,7 +20,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-import streamlit.components.v1 as components
+import streamlit as st
 
 from ui.indicators import build_chart_payload
 
@@ -33,9 +33,28 @@ def _library_js() -> str:
 
 
 def render_price_chart(price_data: dict, theme: dict, currency: str = "$",
-                       key: str = "chart", height: int = 520) -> None:
-    """Draw the interactive chart for one ticker."""
-    payload = build_chart_payload(price_data)
+                       key: str = "chart", height: int = 520, intraday: dict = None) -> None:
+    """
+    Draw the interactive chart for one ticker.
+
+    intraday: optional {"1D": bars, "1W": bars} from get_intraday_history().
+    A span whose fetch failed is simply left out, and its button is hidden.
+    """
+    daily = build_chart_payload(price_data)
+    payload = {"daily": daily}
+    closes = price_data.get("closes") or []
+    for span, bars in (intraday or {}).items():
+        if bars and not bars.get("error") and len(bars.get("closes") or []) >= 2:
+            p = build_chart_payload(bars)
+            p["levels"] = daily["levels"]  # support/resistance and 52W stay on daily data
+            payload[span] = p
+    if "1D" in payload and len(closes) >= 2:
+        # Previous session's close: the baseline for the 1D line and its colour.
+        first_1d = payload["1D"]["time"][0]
+        last_daily = price_data["dates"][-1]
+        from datetime import datetime, timezone
+        day_1d = datetime.fromtimestamp(first_1d, tz=timezone.utc).strftime("%Y-%m-%d")
+        payload["1D"]["prevClose"] = closes[-2] if last_daily == day_1d else closes[-1]
     config = {
         "key": key,
         "currency": currency,
@@ -51,7 +70,13 @@ def render_price_chart(price_data: dict, theme: dict, currency: str = "$",
         .replace("__CONFIG__", json.dumps(config, separators=(",", ":")).replace("</", "<\\/"))
         .replace("/*__LIB__*/", _library_js())
     )
-    components.html(html, height=height, scrolling=False)
+    # st.iframe replaces the deprecated components.v1.html in newer Streamlit.
+    # The HTML is this module's own template plus numeric market data only.
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html, height=height, scrolling=False)
 
 
 _TEMPLATE = r"""<!doctype html>
@@ -96,6 +121,8 @@ _TEMPLATE = r"""<!doctype html>
   .menu .clear { display:block; width: calc(100% - 8px); margin: 6px 4px 2px; border: none; background: transparent; color: var(--muted); font: 500 12px Inter, sans-serif; padding: 6px; border-radius: 8px; cursor:pointer; }
   .menu .clear:hover { background: var(--accent-soft); color: var(--text); }
   #chart { position: relative; width: 100%; }
+  .credit { position:absolute; left: 2px; bottom: 26px; z-index: 5; font-size: 10.5px; color: var(--faint); text-decoration: none; opacity: .8; }
+  .credit:hover { color: var(--muted); opacity: 1; }
   .legend { position:absolute; left: 4px; top: 4px; z-index: 5; pointer-events:none; font-size: 12px; line-height: 1.6; color: var(--muted); }
   .legend b { color: var(--text); font-weight: 600; margin-right: 10px; }
   .legend .i { margin-right: 12px; white-space: nowrap; }
@@ -115,11 +142,13 @@ _TEMPLATE = r"""<!doctype html>
     </div>
   </div>
 </div>
-<div id="chart"><div class="legend" id="legend"></div></div>
+<div id="chart"><div class="legend" id="legend"></div>
+  <a class="credit" href="https://www.tradingview.com/" target="_blank" rel="noopener">Chart by TradingView</a></div>
 <script>/*__LIB__*/</script>
 <script>
 (function () {
-  const D = __DATA__;
+  const ALL = __DATA__;
+  let D = ALL.daily;
   const C = __CONFIG__;
   const T = C.theme;
   const LW = LightweightCharts;
@@ -132,15 +161,19 @@ _TEMPLATE = r"""<!doctype html>
                    bb: T.faint, rsi:'#8B7CF6', macd:'#4F8EF7', macd_signal:'#E0A030', stoch_k:'#4F8EF7',
                    stoch_d:'#E0A030', atr:'#EA7A3A', obv:'#1FB5C9', volume: T.faint, sr: T.muted, hl52: T.faint };
   const PANES = ['volume','rsi','macd','stoch','atr','obv'];
-  const RANGES = [['1M',30],['3M',91],['6M',182],['YTD','ytd'],['1Y',365],['All','all']];
+  const RANGES = [['1D','1D'],['1W','1W'],['1M',30],['3M',91],['6M',182],['YTD','ytd'],['1Y',365],['All','all']]
+    .filter(r => typeof r[1] !== 'string' || !/^1[DW]$/.test(r[1]) || ALL[r[1]]);
 
   // Remember the visitor's choices across Streamlit reruns and theme switches.
   const STORE = 'td-chart-v1';
   let state = { range: '6M', type: 'candles', on: [] };
   try { Object.assign(state, JSON.parse(localStorage.getItem(STORE) || '{}')); } catch (e) {}
+  if (!RANGES.some(r => r[0] === state.range)) state.range = '6M';
   const save = () => { try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) {} };
 
-  const n = D.time.length;
+  let n = D.time.length;
+  const isIntraday = () => state.range === '1D' || state.range === '1W';
+  function pickData() { D = isIntraday() ? ALL[state.range] : ALL.daily; n = D.time.length; }
   const fmt = (v, d = 2) => v == null ? '–' : Number(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
   const fmtBig = v => { if (v == null) return '–'; const a = Math.abs(v);
     if (a >= 1e9) return (v / 1e9).toFixed(2) + 'B'; if (a >= 1e6) return (v / 1e6).toFixed(2) + 'M';
@@ -153,12 +186,15 @@ _TEMPLATE = r"""<!doctype html>
   // ── Toolbar ─────────────────────────────────────────────────────────
   const rangesEl = document.getElementById('ranges');
   RANGES.forEach(([label]) => { const b = document.createElement('button'); b.className = 'r'; b.textContent = label;
-    b.onclick = () => { state.range = label; save(); syncButtons(); applyRange(); if (state.type === 'line') build(); }; rangesEl.appendChild(b); });
+    b.onclick = () => {
+      const wasIntra = isIntraday(); state.range = label; save(); syncButtons();
+      if (wasIntra || isIntraday() || state.type === 'line') build(); else applyRange();
+    }; rangesEl.appendChild(b); });
   document.querySelectorAll('button.t').forEach(b => b.onclick = () => { state.type = b.dataset.type; save(); syncButtons(); build(); });
 
   const menu = document.getElementById('menu');
   let lastGroup = '';
-  D.indicators.forEach(ind => {
+  ALL.daily.indicators.forEach(ind => {
     if (ind.group !== lastGroup) { const h = document.createElement('div'); h.className = 'h'; h.textContent = ind.group; menu.appendChild(h); lastGroup = ind.group; }
     const l = document.createElement('label');
     const sw = COLORS[ind.key] || T.faint;
@@ -185,8 +221,8 @@ _TEMPLATE = r"""<!doctype html>
   // ── Range helpers ───────────────────────────────────────────────────
   function rangeStartIndex() {
     const r = RANGES.find(x => x[0] === state.range) || RANGES[2];
-    if (r[1] === 'all') return 0;
-    const last = new Date(D.time[n - 1] + 'T00:00:00');
+    if (r[1] === 'all' || r[1] === '1D' || r[1] === '1W') return 0;
+    const last = new Date(ALL.daily.time[ALL.daily.time.length - 1] + 'T00:00:00');
     let start;
     if (r[1] === 'ytd') start = new Date(last.getFullYear(), 0, 1);
     else { start = new Date(last); start.setDate(start.getDate() - r[1]); }
@@ -204,6 +240,7 @@ _TEMPLATE = r"""<!doctype html>
   function build() {
     if (chart) { chart.remove(); chart = null; }
     refs = {};
+    pickData();
     // Each lower panel adds height (instead of squeezing the price area).
     const panelCount = PANES.filter(p => state.on.includes(p)).length;
     const total = C.height + panelCount * PANEL_H;
@@ -221,11 +258,13 @@ _TEMPLATE = r"""<!doctype html>
     chart = LW.createChart(holder, {
       autoSize: true,
       layout: { background: { type: 'solid', color: 'transparent' }, textColor: T.muted, fontSize: 11.5,
+                attributionLogo: false,  // replaced by the "Chart by TradingView" credit link
                 fontFamily: "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
                 panes: { separatorColor: T.border, separatorHoverColor: T.accent_soft, enableResize: true } },
       grid: { vertLines: { visible: false }, horzLines: { color: T.grid } },
       rightPriceScale: { borderVisible: false, scaleMargins: { top: 0.14, bottom: 0.08 } },
-      timeScale: { borderVisible: false, rightOffset: 4, barSpacing: 7, minBarSpacing: 1.2, fixLeftEdge: true },
+      timeScale: { borderVisible: false, rightOffset: 4, barSpacing: 7, minBarSpacing: 0.5, fixLeftEdge: true,
+                   timeVisible: isIntraday(), secondsVisible: false },
       crosshair: { mode: LW.CrosshairMode.Normal,
         vertLine: { color: T.faint, width: 1, style: LW.LineStyle.Dashed, labelBackgroundColor: T.text },
         horzLine: { color: T.faint, width: 1, style: LW.LineStyle.Dashed, labelBackgroundColor: T.text } },
@@ -242,7 +281,8 @@ _TEMPLATE = r"""<!doctype html>
       const bars = []; for (let i = 0; i < n; i++) bars.push({ time: D.time[i], open: D.open[i], high: D.high[i], low: D.low[i], close: D.close[i] });
       main.setData(bars);
     } else {
-      const upish = D.close[n - 1] >= D.close[s0];
+      const base = (state.range === '1D' && D.prevClose) ? D.prevClose : D.close[s0];
+      const upish = D.close[n - 1] >= base;
       const col = upish ? T.up : T.down;
       main = chart.addSeries(LW.AreaSeries, {
         lineColor: col, lineWidth: 2, topColor: alpha(col, T.name === 'dark' ? 0.22 : 0.16), bottomColor: alpha(col, 0),
@@ -251,6 +291,8 @@ _TEMPLATE = r"""<!doctype html>
       });
       const pts0 = []; for (let i = 0; i < n; i++) pts0.push({ time: D.time[i], value: D.close[i] });
       main.setData(pts0);
+      if (state.range === '1D' && D.prevClose) main.createPriceLine({ price: D.prevClose, color: T.faint, lineWidth: 1,
+        lineStyle: LW.LineStyle.Dotted, axisLabelVisible: false, title: 'Prev close' });
     }
 
     const on = k => state.on.includes(k);
@@ -314,8 +356,10 @@ _TEMPLATE = r"""<!doctype html>
     requestAnimationFrame(() => applyRange());
     chart.subscribeCrosshairMove(param => {
       let i = n - 1;
-      if (param && param.time) { const idx = D.time.indexOf(typeof param.time === 'string' ? param.time
-        : `${param.time.year}-${String(param.time.month).padStart(2,'0')}-${String(param.time.day).padStart(2,'0')}`); if (idx >= 0) i = idx; }
+      if (param && param.time !== undefined) {
+        const t = typeof param.time === 'object'
+          ? `${param.time.year}-${String(param.time.month).padStart(2,'0')}-${String(param.time.day).padStart(2,'0')}` : param.time;
+        const idx = D.time.indexOf(t); if (idx >= 0) i = idx; }
       renderLegend(i);
     });
     renderLegend(n - 1);
@@ -323,10 +367,12 @@ _TEMPLATE = r"""<!doctype html>
   }
 
   function renderLegend(i) {
-    const prev = i > 0 ? D.close[i - 1] : D.close[i];
+    const prev = (state.range === '1D' && D.prevClose) ? D.prevClose : (i > 0 ? D.close[i - 1] : D.close[i]);
     const ch = prev ? (D.close[i] - prev) / prev * 100 : 0;
     const col = ch >= 0 ? T.up : T.down;
-    const d = new Date(D.time[i] + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const d = typeof D.time[i] === 'number'
+      ? new Date(D.time[i] * 1000).toLocaleString(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+      : new Date(D.time[i] + 'T00:00:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
     let h = `<span class="i"><b>${d}</b></span>`;
     h += `<span class="i">O <b>${fmt(D.open[i])}</b></span><span class="i">H <b>${fmt(D.high[i])}</b></span>`;
     h += `<span class="i">L <b>${fmt(D.low[i])}</b></span><span class="i">C <b>${fmt(D.close[i])}</b></span>`;
@@ -347,7 +393,7 @@ _TEMPLATE = r"""<!doctype html>
 
   function applyRange() {
     if (!chart) return;
-    if (state.range === 'All') { chart.timeScale().fitContent(); return; }
+    if (state.range === 'All' || isIntraday()) { chart.timeScale().fitContent(); return; }
     const s = rangeStartIndex();
     chart.timeScale().setVisibleLogicalRange({ from: s - 0.5, to: n - 1 + 3 });
   }
