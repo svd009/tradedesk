@@ -5,23 +5,28 @@ TradeDesk Streamlit Web Application.
 
 Single stock mode:  Enter a ticker → get a full research report
 Portfolio mode:     Enter holdings → analyze all positions
+Screener:           Filter the ticker universe, then analyze any result
+Track Record:       Usage and how past calls have held up
 
 Run with: streamlit run app.py
+
+Look and feel lives in ui/: theme.py (colors, fonts, light and dark),
+chart.py (the price chart), indicators.py (chart math), html.py (cards,
+tables, pills).
 """
 
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
-import streamlit as st
-import plotly.graph_objects as go
-import plotly.express as px
-from plotly.subplots import make_subplots
-import pandas as pd
+
 import json
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import streamlit as st
 
 from src.orchestrator.tradedesk_orchestrator import TradeDesk
 from src.orchestrator import analysis_cache
@@ -36,12 +41,16 @@ from src.data.market_data import get_price_history, get_fundamentals
 from src.data.scorecard import compute_scorecard, compute_reverse_fair_value
 from src.data.peer_comparison import build_peer_comparison
 from src.data.ticker_directory import COMPANY_TO_TICKER
-from src.data.technical_indicators import (
-    run_full_technical_analysis, compute_sma_series,
-    compute_bollinger_bands, compute_support_resistance,
-)
+from src.data.technical_indicators import run_full_technical_analysis
 from config import SHOW_UPDATED_TIME
 from config import DEMO_PORTFOLIO, PRICE_HISTORY_DAYS, RATE_LIMIT_BUCKET_CAPACITY, RATE_LIMIT_REFILL_SECONDS_PER_TOKEN
+
+from ui import theme
+from ui.chart import render_price_chart
+from ui.html import (
+    esc, tone, pretty, rec_pill, tag, bullet_list, stats_grid, table, stat_card,
+    money, big_money_from_billions, big_number,
+)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -51,293 +60,159 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ── Custom CSS ────────────────────────────────────────────────────────────────
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+st.session_state.setdefault("dark_mode", False)
+if "last_result" not in st.session_state:
+    st.session_state.last_result = None
+    st.session_state.last_mode = None
 
-html, body, [class*="css"] {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-}
+T = theme.current()
+theme.inject_css(T)
 
-/* Numbers get a monospace face — the same reason a real trading
-   terminal does this: digits align cleanly in a metrics grid, which
-   reads as considered rather than default. Targets Streamlit's stable
-   data-testid rather than internal class names, which change between
-   versions. */
-[data-testid="stMetricValue"] {
-    font-family: 'IBM Plex Mono', monospace;
-    font-weight: 600;
-}
-[data-testid="stMetricLabel"] {
-    font-family: 'Inter', sans-serif;
-    font-weight: 500;
-    color: #6B7280;
-}
+MODE_STOCK, MODE_PORTFOLIO, MODE_SCREENER, MODE_TRACK = "Stock research", "Portfolio", "Screener", "Track record"
+MODES = [MODE_STOCK, MODE_PORTFOLIO, MODE_SCREENER, MODE_TRACK]
+if st.session_state.get("mode") not in MODES:
+    st.session_state["mode"] = MODE_STOCK
 
-/* A quiet masthead instead of a plain st.title() */
-.td-masthead {
-    padding: 4px 0 16px 0;
-    border-bottom: 2px solid #0F5C5C;
-    margin-bottom: 12px;
-}
-.td-masthead h1 {
-    font-family: 'Inter', sans-serif;
-    font-weight: 700;
-    font-size: 26px;
-    color: #1F2937;
-    margin: 0;
-    letter-spacing: -0.01em;
-}
-.td-masthead p {
-    font-family: 'Inter', sans-serif;
-    color: #6B7280;
-    font-size: 13px;
-    margin: 3px 0 0 0;
+POPULAR = [
+    ("NVDA", "NVIDIA"), ("AAPL", "Apple"), ("MSFT", "Microsoft"), ("TSLA", "Tesla"),
+    ("AMZN", "Amazon"), ("GOOGL", "Alphabet"), ("META", "Meta"), ("JPM", "JPMorgan Chase"),
+]
+
+AGENT_LABELS = {
+    "SA1 NewsAgent": "News", "SA2 FundamentalsAgent": "Fundamentals",
+    "SA3 TechnicalAgent": "Technical", "SA4 MacroAgent": "Macro", "SA5 RiskAgent": "Risk",
 }
 
-/* Recommendation badge — muted, confident colors instead of loud
-   saturated ones, echoing the candlestick chart's own bull/bear
-   colors rather than introducing new ones. */
-.rec-badge {
-    display: inline-block;
-    padding: 10px 22px;
-    border-radius: 6px;
-    font-size: 19px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    font-family: 'Inter', sans-serif;
-}
-.STRONG_BUY  { background: #15803D; color: #FAFAF9; }
-.BUY         { background: #16A34A; color: #FAFAF9; }
-.HOLD        { background: #B45309; color: #FAFAF9; }
-.SELL        { background: #DC2626; color: #FAFAF9; }
-.STRONG_SELL { background: #991B1B; color: #FAFAF9; }
+DISCLAIMER = ("Research and educational tool, not investment advice. AI analysis can be wrong; "
+              "please talk to a licensed financial adviser before investing.")
 
-.signal-pill {
-    display: inline-block;
-    padding: 4px 13px;
-    border-radius: 4px;
-    font-size: 12px;
-    font-weight: 600;
-    margin: 2px;
-    font-family: 'Inter', sans-serif;
-    letter-spacing: 0.01em;
-}
-.bullish  { background: #DCFCE7; color: #15803D; }
-.bearish  { background: #FEE2E2; color: #991B1B; }
-.neutral  { background: #FEF3C7; color: #92400E; }
-.na       { background: #F3F4F6; color: #6B7280; }
 
-/* Consistent page width and breathing room — a wide, edge-to-edge
-   layout reads as unfinished; a comfortable max-width with real top/
-   bottom padding is one of the simplest things that makes an app feel
-   like a finished product rather than a default framework page. */
-.block-container {
-    max-width: 1400px;
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-}
-
-/* A slightly distinct sidebar background — subtle separation from the
-   main content instead of the two blending into one flat surface. */
-[data-testid="stSidebar"] {
-    background: #F5F3EE;
-    border-right: 1px solid #E5E2DA;
-}
-
-/* Card treatment for featured metrics — the landing page highlights
-   and the Scorecard specifically, NOT the dense data grids (key
-   levels, fundamentals), which already needed to get SMALLER, not
-   heavier, per earlier feedback. This is deliberately light, not the
-   dark gradient a fintech-dark-theme reference would use — same
-   structural idea (a bordered, gently-elevated card), translated into
-   the app's own warm palette instead of copying dark colors over. */
-.metric-card {
-    background: linear-gradient(145deg, #FFFFFF, #FAF9F6);
-    border: 1px solid #E5E2DA;
-    border-radius: 10px;
-    padding: 14px 16px;
-}
-.metric-card .metric-card-label {
-    color: #6B7280;
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    font-family: 'Inter', sans-serif;
-}
-.metric-card .metric-card-value {
-    color: #1F2937;
-    font-size: 20px;
-    font-weight: 700;
-    font-family: 'IBM Plex Mono', monospace;
-    margin-top: 4px;
-}
-.metric-card .metric-card-delta {
-    color: #6B7280;
-    font-size: 11px;
-    margin-top: 2px;
-}
-
-/* Rounded, slightly bolder buttons and expanders — small polish that
-   adds up; default Streamlit buttons/expanders are perfectly
-   functional but visually anonymous. */
-.stButton > button {
-    border-radius: 8px;
-    font-weight: 600;
-}
-div[data-testid="stExpander"] {
-    border: 1px solid #E5E2DA;
-    border-radius: 10px;
-}
-</style>
-""", unsafe_allow_html=True)
+def start_analysis(ticker: str):
+    """Button callback: jump to Stock research and run the ticker right away."""
+    st.session_state["mode"] = MODE_STOCK
+    st.session_state["ticker_symbol_input"] = ticker
+    st.session_state["auto_run_requested"] = True
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
+_BRAND_SVG = (
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2.4" '
+    'stroke-linecap="round" stroke-linejoin="round"><polyline points="3 17 9 11 13 15 21 7"/>'
+    '<polyline points="15 7 21 7 21 13"/></svg>'
+)
+
 with st.sidebar:
     st.markdown(
-        '<div class="td-masthead"><h1>📈 TradeDesk</h1>'
-        '<p>Multi-Subagent Equity Research</p></div>',
+        f'<div class="td-brand"><div class="td-brand-mark">{_BRAND_SVG.format(c=T["accent_text"])}</div>'
+        f'<div class="td-brand-name">TradeDesk</div></div>',
         unsafe_allow_html=True,
     )
-    st.divider()
 
-    mode = st.radio("Analysis Mode", ["Single Stock", "Portfolio", "🔎 Screener", "📊 Track Record"], index=0)
-    st.divider()
+    mode = st.radio("Navigate", MODES, key="mode", label_visibility="collapsed")
 
-    run_button = False  # only set for real in the form below — Track
-                        # Record mode has no form/button of its own,
-                        # it just renders immediately when selected
+    run_button = False  # only set for real in the forms below
 
-    if mode == "📊 Track Record":
-        st.caption("See how many analyses have run, and how the "
-                   "recommendations have actually held up so far.")
-
-    elif mode == "🔎 Screener":
-        st.caption("Filter across the whole ticker universe by real metrics, "
-                   "then click into any result for the full deep analysis.")
-
-    elif mode == "Single Stock":
-        # Outside the form on purpose — widgets inside st.form don't fire
-        # on_change until the form is submitted, but we want selecting a
-        # company here to update the ticker field immediately, before the
-        # user even clicks Run Analysis.
+    if mode == MODE_STOCK:
+        st.markdown('<div class="td-side-label">Research a stock</div>', unsafe_allow_html=True)
+        # Outside the form on purpose: widgets inside st.form don't fire
+        # on_change until submit, and picking a company should run at once.
         company_options = sorted(COMPANY_TO_TICKER.keys())
 
         def _apply_company_selection():
             selected = st.session_state.get("_company_search_select")
             if selected:
                 st.session_state["ticker_symbol_input"] = COMPANY_TO_TICKER[selected]
-                # Picking a company IS the "go" action — Enter can't submit
-                # this box (it's deliberately outside the form so it can
-                # update the ticker field immediately), so treat the
-                # selection itself as the trigger instead of making
-                # someone press Enter or click Run afterward.
                 st.session_state["auto_run_requested"] = True
 
         st.selectbox(
-            "Don't know the ticker? Search by company name",
+            "Search by company name",
             options=company_options,
-            index=None,  # no option pre-selected — shows `placeholder` below
-                         # instead, styled light/faded by Streamlit itself,
-                         # rather than a fake option sitting in the list
-            placeholder="🔍 Search by company name...",
+            index=None,
+            placeholder="Search by company name",
             key="_company_search_select",
             on_change=_apply_company_selection,
-            help="Selecting a company here fills in the ticker field below. "
-                 "You can still type a ticker directly if it's not in this list.",
+            label_visibility="collapsed",
         )
 
-    # Track Record and Screener modes have no form, no ticker input, no
-    # run button — both render immediately below once selected.
-    if mode not in ("📊 Track Record", "🔎 Screener"):
-        # Wrapped in a form so pressing Enter in the ticker field submits,
-        # same as clicking the button — st.text_input alone doesn't do this,
-        # only a form's submit button (and Enter within it) does.
-        with st.form("analysis_form"):
-            if mode == "Single Stock":
-                ticker_input = st.text_input(
-                    "Ticker Symbol",
-                    value="",
-                    key="ticker_symbol_input",
-                    placeholder="Add ticker here (e.g. NVDA, AAPL, RELIANCE.NS)",
-                ).upper().strip()
-                include_portfolio_context = st.checkbox(
-                    "Include portfolio context (SA5)",
-                    value=False,
-                    help="Analyzes how this stock fits the demo portfolio"
-                )
-                portfolio_for_analysis = DEMO_PORTFOLIO if include_portfolio_context else None
-                force_refresh = st.checkbox(
-                    "Force fresh analysis",
-                    value=False,
-                    help="Check this to run a brand-new analysis right now, "
-                         "instead of using a recent result."
-                )
-            else:
-                st.subheader("Portfolio Holdings")
-                st.caption("Enter ticker and weight (%) for each holding")
-
-                portfolio_input = {}
-                default_tickers = list(DEMO_PORTFOLIO.keys())
-                default_weights = [int(w * 100) for w in DEMO_PORTFOLIO.values()]
-
-                for i in range(5):
-                    col1, col2 = st.columns([2, 1])
-                    with col1:
-                        t = st.text_input(
-                            f"Ticker {i+1}",
-                            value=default_tickers[i] if i < len(default_tickers) else "",
-                            key=f"ticker_{i}",
-                            label_visibility="collapsed",
-                            placeholder=f"Ticker {i+1}",
-                        )
-                    with col2:
-                        w = st.number_input(
-                            f"Weight {i+1}",
-                            min_value=0, max_value=100,
-                            value=default_weights[i] if i < len(default_weights) else 0,
-                            key=f"weight_{i}",
-                            label_visibility="collapsed",
-                        )
-                    if t and w > 0:
-                        portfolio_input[t.upper()] = w / 100
-
-            st.divider()
-            run_button = st.form_submit_button(
-                "🔍 Run Analysis" if mode == "Single Stock" else "🔍 Analyze Portfolio",
-                type="primary",
-                use_container_width=True,
+        # A form so pressing Enter in the ticker field submits.
+        with st.form("analysis_form", border=False):
+            ticker_input = st.text_input(
+                "Ticker",
+                value="",
+                key="ticker_symbol_input",
+                placeholder="Or type a ticker: NVDA, RELIANCE.NS",
+                label_visibility="collapsed",
+            ).upper().strip()
+            include_portfolio_context = st.checkbox(
+                "Include portfolio context",
+                value=False,
+                help="Also checks how this stock fits the demo portfolio.",
             )
+            portfolio_for_analysis = DEMO_PORTFOLIO if include_portfolio_context else None
+            force_refresh = st.checkbox(
+                "Force fresh analysis",
+                value=False,
+                help="Run a brand-new analysis now instead of using a recent result.",
+            )
+            run_button = st.form_submit_button("Run analysis", type="primary", use_container_width=True)
 
-    st.divider()
-    # NOTE (not shown in UI): "Built with Claude API · Multi-subagent
-    # architecture · Bedrock-ready" used to appear here as a sidebar caption.
+    elif mode == MODE_PORTFOLIO:
+        st.markdown('<div class="td-side-label">Holdings and weight (%)</div>', unsafe_allow_html=True)
+        with st.form("portfolio_form", border=False):
+            portfolio_input = {}
+            default_tickers = list(DEMO_PORTFOLIO.keys())
+            default_weights = [int(w * 100) for w in DEMO_PORTFOLIO.values()]
+            for i in range(5):
+                col1, col2 = st.columns([2, 1])
+                with col1:
+                    t = st.text_input(
+                        f"Ticker {i+1}",
+                        value=default_tickers[i] if i < len(default_tickers) else "",
+                        key=f"ticker_{i}",
+                        label_visibility="collapsed",
+                        placeholder=f"Ticker {i+1}",
+                    )
+                with col2:
+                    w = st.number_input(
+                        f"Weight {i+1}",
+                        min_value=0, max_value=100,
+                        value=default_weights[i] if i < len(default_weights) else 0,
+                        key=f"weight_{i}",
+                        label_visibility="collapsed",
+                    )
+                if t and w > 0:
+                    portfolio_input[t.upper()] = w / 100
+            run_button = st.form_submit_button("Analyze portfolio", type="primary", use_container_width=True)
+
+    elif mode == MODE_SCREENER:
+        st.caption("Filter the whole ticker universe by real metrics, then analyze any result in one click.")
+    else:
+        st.caption("How much TradeDesk has been used, and how its calls have held up.")
+
+    st.markdown('<div class="td-side-label">Appearance</div>', unsafe_allow_html=True)
+    st.toggle("Dark mode", key="dark_mode")
 
 
 # ── Helper functions ──────────────────────────────────────────────────────────
 
-# Common currency codes yfinance returns via stock.info["currency"], mapped
-# to their display symbol. Falls back to the code itself (e.g. "SEK") for
-# anything not in this list, rather than silently assuming USD.
 _CURRENCY_SYMBOLS = {
     "USD": "$", "INR": "₹", "GBP": "£", "EUR": "€", "JPY": "¥",
     "CNY": "¥", "HKD": "HK$", "KRW": "₩", "CAD": "C$", "AUD": "A$",
     "SGD": "S$", "CHF": "CHF ", "BRL": "R$",
 }
 
+_EMOJI = re.compile(r"[^\w\s/&()%.,+'-]", flags=re.UNICODE)
+
+
+def strip_emoji(text: str) -> str:
+    return _EMOJI.sub("", text or "").strip()
+
 
 def is_supported_ticker(ticker: str) -> bool:
-    """
-    TradeDesk currently supports US tickers (no suffix, e.g. AAPL) and
-    Indian NSE/BSE tickers (.NS or .BO suffix, e.g. RELIANCE.NS). Anything
-    else (other .XX exchange suffixes) is rejected with a clear message
-    rather than silently returning wrong or empty data.
-    """
+    """US tickers (no suffix) and Indian NSE/BSE tickers (.NS / .BO) only."""
     ticker = ticker.upper().strip()
     if "." not in ticker:
-        return True  # no suffix — treated as a US ticker
+        return True
     return ticker.endswith(".NS") or ticker.endswith(".BO")
 
 
@@ -345,188 +220,21 @@ def currency_symbol(currency_code: str) -> str:
     return _CURRENCY_SYMBOLS.get(currency_code, f"{currency_code} " if currency_code else "$")
 
 
-def signal_pill(label, value):
-    if value is None:
-        return f'<span class="signal-pill na">N/A</span>'
-    v = str(value).upper()
-    if any(x in v for x in ("BULLISH", "STRONG", "FAVORABLE", "ACCELERATING",
-                              "CHEAP", "EXCELLENT", "GOOD", "OUTPERFORM",
-                              "BUY", "UPTREND")):
-        css = "bullish"
-    elif any(x in v for x in ("BEARISH", "WEAK", "UNFAVORABLE", "DECELERATING",
-                                "EXPENSIVE", "POOR", "UNDERPERFORM",
-                                "SELL", "DOWNTREND", "NEGATIVE")):
-        css = "bearish"
-    else:
-        css = "neutral"
-    return f'<span class="signal-pill {css}">{value}</span>'
+def html(markup: str):
+    st.markdown(markup, unsafe_allow_html=True)
 
 
-def compact_metric(label: str, value: str, delta: str = None) -> str:
-    """
-    A small, fixed-size metric display — a replacement for st.metric(),
-    whose default font size doesn't shrink for narrow columns. That was
-    a real bug: numbers with decimals (e.g. "$1,234.56") were
-    overflowing or getting visually cut off whenever squeezed into a
-    row of 4-5 columns (the key_levels grid, the Synthesis Quality
-    Score breakdown, the Scorecard). This renders at a fixed, smaller
-    size regardless of column width, so values always fit.
-    """
-    delta_html = (
-        f'<div style="color:#6B7280; font-size:11px; margin-top:2px; '
-        f'white-space:normal; line-height:1.3;">{delta}</div>'
-        if delta else ""
-    )
-    return (
-        f'<div style="margin-bottom:8px; min-width:0;">'
-        f'<div style="color:#6B7280; font-size:11px; white-space:nowrap;">{label}</div>'
-        f'<div style="font-family:\'IBM Plex Mono\',monospace; font-weight:600; '
-        f'font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{value}</div>'
-        f'{delta_html}'
-        f'</div>'
-    )
+def _pct(value):
+    """Format a decimal (0.63) as a percentage string (63.0%), handling None."""
+    return f"{value * 100:.1f}%" if isinstance(value, (int, float)) else "N/A"
 
 
-def metric_card(label: str, value: str, delta: str = None) -> str:
-    """
-    A bordered, gently-elevated card version of a metric — for
-    FEATURED highlights only (the landing page stats, the Scorecard),
-    not the dense data grids. Those grids (key_levels, the 17-metric
-    fundamentals table) specifically needed to get SMALLER per earlier
-    feedback about excess whitespace, so they stay on compact_metric;
-    wrapping every cell in a heavy card there would recreate that exact
-    problem. This is for the handful of places meant to draw the eye.
-    """
-    delta_html = f'<div class="metric-card-delta">{delta}</div>' if delta else ""
-    return (
-        f'<div class="metric-card">'
-        f'<div class="metric-card-label">{label}</div>'
-        f'<div class="metric-card-value">{value}</div>'
-        f'{delta_html}'
-        f'</div>'
-    )
+def _num(value, decimals=2):
+    return f"{value:.{decimals}f}" if isinstance(value, (int, float)) else "N/A"
 
 
-def rec_color(rec):
-    colors = {
-        "STRONG_BUY": "#1a7340", "BUY": "#2d9e5f",
-        "HOLD": "#a67c00",
-        "SELL": "#c0392b", "STRONG_SELL": "#7b241c",
-    }
-    return colors.get(rec, "#555")
-
-
-def price_chart(ticker, chart_type="Candlestick", overlays=None, show_volume=True):
-    """
-    Build the price chart.
-
-    chart_type: "Candlestick" or "Line"
-    overlays:   subset of {"SMA 20", "SMA 50", "SMA 200", "Bollinger Bands",
-                "Support/Resistance"} — the most commonly used technical
-                markers, kept as an explicit opt-in list so the chart
-                doesn't get cluttered by default.
-    show_volume: whether to add a volume bar panel below the price panel.
-    """
-    overlays = overlays or []
-    price_data = get_price_history(ticker, days=PRICE_HISTORY_DAYS)
-    if price_data.get("error") or not price_data.get("closes"):
-        return None
-
-    dates = pd.to_datetime(price_data["dates"])
-    closes = price_data["closes"]
-    opens = price_data.get("opens", closes)
-    highs = price_data.get("highs", closes)
-    lows = price_data.get("lows", closes)
-    volumes = price_data.get("volumes", [])
-    curr = currency_symbol(price_data.get("currency", "USD"))
-
-    rows = 2 if show_volume else 1
-    row_heights = [0.75, 0.25] if show_volume else [1.0]
-    fig = make_subplots(
-        rows=rows, cols=1, shared_xaxes=True,
-        row_heights=row_heights, vertical_spacing=0.03,
-    )
-
-    # ── Price panel: candlestick or line ────────────────────────────
-    if chart_type == "Candlestick":
-        fig.add_trace(go.Candlestick(
-            x=dates, open=opens, high=highs, low=lows, close=closes,
-            name=ticker, increasing_line_color="#16a34a", decreasing_line_color="#dc2626",
-            showlegend=False,
-        ), row=1, col=1)
-    else:
-        fig.add_trace(go.Scatter(
-            x=dates, y=closes, name=ticker, line=dict(color="#2563eb", width=2),
-            hovertemplate="%{x|%b %d}<br>" + curr + "%{y:.2f}<extra></extra>", showlegend=False,
-        ), row=1, col=1)
-
-    # ── Overlays: real rolling series, not flat single-value lines ──
-    sma_colors = {"SMA 20": "#7c3aed", "SMA 50": "#f59e0b", "SMA 200": "#ef4444"}
-    for label, color in sma_colors.items():
-        if label in overlays:
-            period = int(label.split()[-1])
-            series = compute_sma_series(closes, period)
-            fig.add_trace(go.Scatter(
-                x=dates, y=series, name=label, line=dict(color=color, width=1.3),
-                hovertemplate=f"{label}: {curr}" + "%{y:.2f}<extra></extra>",
-            ), row=1, col=1)
-
-    if "Bollinger Bands" in overlays:
-        bb = compute_bollinger_bands(closes, period=20, num_std=2.0)
-        fig.add_trace(go.Scatter(
-            x=dates, y=bb["upper"], name="Bollinger Upper",
-            line=dict(color="#94a3b8", width=1, dash="dot"),
-            hovertemplate="Upper: " + curr + "%{y:.2f}<extra></extra>",
-        ), row=1, col=1)
-        fig.add_trace(go.Scatter(
-            x=dates, y=bb["lower"], name="Bollinger Lower",
-            line=dict(color="#94a3b8", width=1, dash="dot"),
-            fill="tonexty", fillcolor="rgba(148,163,184,0.08)",
-            hovertemplate="Lower: " + curr + "%{y:.2f}<extra></extra>",
-        ), row=1, col=1)
-
-    if "Support/Resistance" in overlays:
-        sr = compute_support_resistance(closes)
-        if sr.get("support"):
-            fig.add_hline(y=sr["support"], line_dash="dash", line_color="#16a34a",
-                          annotation_text="Support", row=1, col=1)
-        if sr.get("resistance"):
-            fig.add_hline(y=sr["resistance"], line_dash="dash", line_color="#dc2626",
-                          annotation_text="Resistance", row=1, col=1)
-
-    # ── Volume panel ──────────────────────────────────────────────
-    if show_volume and volumes:
-        bar_colors = [
-            "#16a34a" if closes[i] >= (opens[i] if i < len(opens) else closes[i-1] if i > 0 else closes[i])
-            else "#dc2626"
-            for i in range(len(closes))
-        ]
-        fig.add_trace(go.Bar(
-            x=dates, y=volumes, name="Volume", marker_color=bar_colors,
-            showlegend=False, hovertemplate="Vol: %{y:,}<extra></extra>",
-        ), row=2, col=1)
-
-    fig.update_layout(
-        height=440 if show_volume else 340,
-        margin=dict(l=0, r=0, t=10, b=0),
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        showlegend=bool(overlays),
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
-        xaxis_rangeslider_visible=False,
-        dragmode="pan",  # click-and-drag scrolls the chart directly, no toolbar needed
-    )
-    fig.update_xaxes(showgrid=False)
-    # Show the most recent 180 days by default — the full ~20 months of
-    # fetched history (PRICE_HISTORY_DAYS) is still in the chart's data,
-    # just outside the initial view. Dragging left reveals it.
-    if len(dates) > 0:
-        default_window_start = dates.max() - pd.Timedelta(days=180)
-        fig.update_xaxes(range=[default_window_start, dates.max()])
-    fig.update_yaxes(showgrid=True, gridcolor="#f0f0f0", row=1, col=1)
-    if show_volume:
-        fig.update_yaxes(showgrid=False, row=2, col=1)
-    return fig
-
+def _market_tz(ticker: str) -> ZoneInfo:
+    return ZoneInfo("Asia/Kolkata") if ticker.upper().endswith((".NS", ".BO")) else ZoneInfo("America/New_York")
 
 
 # Fields that hold the plain-English writeup for a subagent finding.
@@ -539,233 +247,164 @@ _LIST_FIELDS = ("key_events", "key_strengths", "key_risks", "tailwinds",
 
 
 def render_subagent_finding(data: dict, currency: str = "$"):
-    """
-    Render one subagent's finding as readable prose and signal pills,
-    instead of dumping the raw JSON the model returned.
-    """
-    # 1. The plain-English writeup goes first and reads like actual research.
+    """One agent's finding as readable prose, tags and lists, not raw JSON."""
+    if data.get("error") or data.get("_timed_out"):
+        st.caption("This research area didn't return data for this analysis.")
+        return
+
     for field in _SUMMARY_FIELDS:
         if data.get(field):
-            st.markdown(f"> {data[field]}")
+            html(f'<div class="td-prose" style="margin-bottom:16px">{esc(data[field])}</div>')
 
-    # 2. Status-style fields (single string values, not lists/dicts) as pills.
     status_fields = {
         k: v for k, v in data.items()
-        if k not in _HIDDEN_FIELDS and k not in _SUMMARY_FIELDS
-        and k not in _LIST_FIELDS and k != "confidence" and k != "key_levels"
-        and isinstance(v, (str, bool)) and v is not None
+        if k not in _HIDDEN_FIELDS and k not in _SUMMARY_FIELDS and not k.startswith("_")
+        and k not in _LIST_FIELDS and k not in ("confidence", "key_levels", "error")
+        and isinstance(v, (str, bool)) and v is not None and str(v).strip()
     }
     if status_fields:
-        pills = " &nbsp; ".join(
-            f"**{k.replace('_', ' ').title()}:** {signal_pill(k, v)}"
+        html("".join(
+            f'<span style="display:inline-block;margin:0 14px 8px 0"><span class="td-kv-label">'
+            f'{esc(k.replace("_", " ").capitalize())}</span>{tag(v)}</span>'
             for k, v in status_fields.items()
-        )
-        st.markdown(pills, unsafe_allow_html=True)
+        ))
 
-    # 3. Numeric/price levels (e.g. technical support & resistance) as metrics.
-    # Fields that are index/ratio numbers, not prices — no currency prefix.
     _NON_CURRENCY_LEVELS = {"rsi"}
-    # Labels that need finance-standard capitalization rather than
-    # generic title-casing ("Sma 200" -> "200-Day SMA").
-    _LEVEL_LABEL_OVERRIDES = {"sma_200": "200-Day SMA", "sma_50": "50-Day SMA", "sma_20": "20-Day SMA", "rsi": "RSI"}
-
-    if isinstance(data.get("key_levels"), dict):
-        levels = data["key_levels"]
-        cols = st.columns(len(levels))
-        for col, (label, val) in zip(cols, levels.items()):
-            display_label = _LEVEL_LABEL_OVERRIDES.get(label, label.replace("_", " ").title())
+    _LEVEL_LABELS = {"sma_200": "200-day SMA", "sma_50": "50-day SMA", "sma_20": "20-day SMA",
+                     "rsi": "RSI", "current_price": "Price"}
+    if isinstance(data.get("key_levels"), dict) and data["key_levels"]:
+        pairs = []
+        for label, val in data["key_levels"].items():
+            name = _LEVEL_LABELS.get(label, label.replace("_", " ").capitalize())
             if isinstance(val, (int, float)):
-                display_val = f"{val:,.2f}" if label in _NON_CURRENCY_LEVELS else f"{currency}{val:,.2f}"
-            else:
-                display_val = val
-            with col:
-                st.markdown(compact_metric(display_label, display_val), unsafe_allow_html=True)
+                val = f"{val:,.2f}" if label in _NON_CURRENCY_LEVELS else f"{currency}{val:,.2f}"
+            pairs.append((name, val))
+        html('<div style="margin:14px 0 18px 0">' + stats_grid(pairs, columns=min(len(pairs), 5)) + "</div>")
 
-    # 4. List fields as actual bullet points, not JSON arrays.
     for field in _LIST_FIELDS:
         items = data.get(field)
-        if items:
-            st.markdown(f"**{field.replace('_', ' ').title()}**")
-            for item in items:
-                if isinstance(item, dict):
-                    # e.g. news key_events: [{"event": ..., "impact": ..., "materiality": ...}]
-                    label = item.get("event") or item.get("headline") or str(item)
-                    extra = " · ".join(
-                        str(v) for k, v in item.items() if k not in ("event", "headline")
-                    )
-                    st.markdown(f"- {label}" + (f" _({extra})_" if extra else ""))
-                else:
-                    st.markdown(f"- {item}")
+        if not items:
+            continue
+        lines = []
+        for item in items:
+            if isinstance(item, dict):
+                label = item.get("event") or item.get("headline") or str(item)
+                extra = " · ".join(str(v) for k, v in item.items() if k not in ("event", "headline") and v)
+                lines.append(f"{label} ({extra})" if extra else label)
+            else:
+                lines.append(item)
+        html(f'<div class="td-subtitle">{esc(field.replace("_", " ").capitalize())}</div>' + bullet_list(lines))
 
-    # 5. Confidence as a simple progress indicator.
     if isinstance(data.get("confidence"), (int, float)):
-        st.progress(min(max(data["confidence"], 0.0), 1.0),
-                     text=f"Model confidence: {data['confidence']:.0%}")
-
-
-def _pct(value):
-    """Format a decimal (0.63) as a percentage string (63.0%), handling None."""
-    return f"{value * 100:.1f}%" if isinstance(value, (int, float)) else "N/A"
-
-
-def _num(value, decimals=2):
-    return f"{value:.{decimals}f}" if isinstance(value, (int, float)) else "N/A"
+        c = min(max(data["confidence"], 0.0), 1.0)
+        html(f'<div style="max-width:320px;margin-top:8px"><div class="td-kv-label">Agent confidence '
+             f'<b style="color:inherit">{c:.0%}</b></div><div class="td-bar"><div style="width:{c*100:.0f}%"></div></div></div>')
 
 
 def render_quarterly_and_fundamentals(ticker: str, currency: str = "$"):
     """
-    Real quarterly earnings and fundamental ratios, straight from Yahoo
-    Finance. Shown separately from the Fundamentals agent's own narrative
-    summary so the actual numbers are guaranteed accurate rather than
-    depending on the model to transcribe them correctly in prose.
+    Real quarterly earnings and ratios, straight from Yahoo Finance, so the
+    numbers never depend on a model transcribing them correctly.
     """
     fund = get_fundamentals(ticker)
     if fund.get("error"):
-        st.caption("Fundamental data unavailable for this ticker.")
+        st.caption("Fundamental data is unavailable for this ticker right now.")
         return
 
-    # ── Scorecard: 4 rule-based 0-10 scores, inspired by Tickertape's own
-    # Scorecard feature. Deterministic and reproducible — unlike the AI
-    # synthesis's Composite Score badge, these come from a fixed formula
-    # over real data, not model judgment. See src/data/scorecard.py.
+    # Scorecard: 4 rule-based 0-10 scores. Deterministic, not AI-generated.
     price_data = get_price_history(ticker, days=PRICE_HISTORY_DAYS)
     scorecard = compute_scorecard(fund, price_data)
-    st.markdown("**Scorecard**")
+    html('<div class="td-section-title">Scorecard</div>')
     score_cols = st.columns(4)
     for col, (category, data) in zip(score_cols, scorecard.items()):
-        score_display = f"{data['score']:.1f}/10" if data["score"] is not None else "N/A"
+        score_display = f"{data['score']:.1f}" if data["score"] is not None else "N/A"
         with col:
-            st.markdown(metric_card(category.capitalize(), score_display, data["label"]), unsafe_allow_html=True)
-    st.caption("Rule-based scores computed directly from the data below — "
-               "not generated by the AI, always reproducible from the same inputs.")
+            html(stat_card(category.capitalize(), score_display + (" / 10" if data["score"] is not None else ""), data["label"]))
+    st.caption("Rule-based scores computed from the data below. Not generated by AI, always reproducible.")
 
-    # ── What-if slider: live sensitivity test on the Growth/Valuation
-    # scores, same idea as TickerWorth's WACC slider — since Scorecard
-    # is a plain formula (not an AI call), dragging this recomputes the
-    # real score instantly, no extra cost, no extra latency.
-    with st.expander("🎛️ What if growth were different?"):
+    # What-if: since the scorecard is a plain formula, this recomputes instantly.
+    with st.expander("What if growth were different?"):
         default_growth_pct = round((fund.get("earnings_growth_yoy") or fund.get("revenue_growth_yoy") or 0.10) * 100, 1)
         assumed_growth_pct = st.slider(
             "Assumed earnings growth rate (%)",
-            min_value=-30.0, max_value=80.0, value=float(default_growth_pct), step=1.0,
+            min_value=-30.0, max_value=80.0, value=float(min(max(default_growth_pct, -30.0), 80.0)), step=1.0,
             key=f"whatif_growth_{ticker}",
-            help="Drag to see how the Growth and Valuation scores would change "
-                 "under a different growth assumption than what's currently reported.",
         )
         hypothetical_fund = dict(fund)
         hypothetical_fund["earnings_growth_yoy"] = assumed_growth_pct / 100
         pe = fund.get("pe_ratio")
-        # PEG = P/E ÷ growth% becomes numerically unstable near zero growth
-        # (a P/E of 300 ÷ 1% growth gives an absurd PEG of 300) — standard
-        # financial practice treats PEG as unreliable below meaningful
-        # growth, so this only computes it above a 5% threshold, falling
-        # back to the raw P/E score otherwise (same fallback scorecard.py
-        # already uses when PEG is genuinely unavailable).
+        # PEG is unstable near zero growth, so only compute it above 5%.
         hypothetical_fund["peg_ratio"] = (pe / assumed_growth_pct) if (pe and assumed_growth_pct > 5) else None
-
         whatif_scorecard = compute_scorecard(hypothetical_fund, price_data)
-        col1, col2 = st.columns(2)
-        for col, category in zip([col1, col2], ["growth", "valuation"]):
-            real = scorecard[category]
-            whatif = whatif_scorecard[category]
+        pairs = []
+        for category in ("growth", "valuation"):
+            real, whatif = scorecard[category], whatif_scorecard[category]
             real_display = f"{real['score']:.1f}" if real["score"] is not None else "N/A"
             whatif_display = f"{whatif['score']:.1f}" if whatif["score"] is not None else "N/A"
-            with col:
-                st.markdown(compact_metric(
-                    f"{category.capitalize()} (at {assumed_growth_pct:.0f}% growth)",
-                    whatif_display,
-                    f"vs {real_display} today" if real["score"] is not None else None,
-                ), unsafe_allow_html=True)
-        st.caption("Performance and Profitability aren't affected by this assumption, "
-                   "only shown here for the two scores that actually depend on growth.")
-    st.divider()
+            pairs.append((f"{category.capitalize()} at {assumed_growth_pct:.0f}% growth", whatif_display,
+                          f"vs {real_display} today"))
+        html(stats_grid(pairs, columns=2))
+        st.caption("Only Growth and Valuation depend on the growth assumption.")
 
-    # ── Reverse fair-value: what growth does the CURRENT PRICE already
-    # assume, versus what the company is actually delivering.
     rfv = compute_reverse_fair_value(fund)
     if rfv["implied_growth_pct"] is not None:
-        st.markdown("**What Growth Is the Price Already Assuming?**")
+        html('<div class="td-section-title" style="margin-top:28px">What growth is the price assuming?</div>')
+        pairs = [("Price implies", f"{rfv['implied_growth_pct']:.0f}% growth")]
         if rfv["actual_growth_pct"] is not None:
-            col_implied, col_actual = st.columns(2)
-            with col_implied:
-                st.markdown(compact_metric("Price Implies", f"{rfv['implied_growth_pct']:.0f}% growth"), unsafe_allow_html=True)
-            with col_actual:
-                st.markdown(compact_metric("Actually Delivering", f"{rfv['actual_growth_pct']:.0f}% growth"), unsafe_allow_html=True)
+            pairs.append(("Actually delivering", f"{rfv['actual_growth_pct']:.0f}% growth"))
+        html(stats_grid(pairs, columns=2))
         st.caption(rfv["interpretation"])
-        st.divider()
 
-    # ── Peer comparison: named, real competitors, not a sector average.
-    # Only shown for tickers with a curated peer mapping — see
-    # src/data/peer_comparison.py for why this is intentionally a small,
-    # factually-checked list rather than an automatic sector match.
     peer_comparison = build_peer_comparison(ticker, fund, get_fundamentals)
     if peer_comparison:
-        st.markdown("**Peer Comparison**")
-        rows_display = []
+        html('<div class="td-section-title" style="margin-top:28px">Peer comparison</div>')
+        rows = []
+        cols = ["Ticker"] + [label for _, label, _ in peer_comparison["metrics"]]
         for row in peer_comparison["rows"]:
-            display_row = {"Ticker": row["ticker"] + (" (this stock)" if row["is_subject"] else "")}
+            r = {"Ticker": row["ticker"], "_subject": row["is_subject"]}
             for key, label, is_pct in peer_comparison["metrics"]:
                 val = row.get(key)
-                if val is None:
-                    display_row[label] = "N/A"
-                elif is_pct:
-                    display_row[label] = f"{val * 100:.1f}%"
-                else:
-                    display_row[label] = f"{val:.2f}"
-            rows_display.append(display_row)
-        st.dataframe(pd.DataFrame(rows_display), hide_index=True, use_container_width=True)
-        st.caption("Peers are named, real competitors from a small curated list, "
-                   "not an automatic sector match.")
-        st.divider()
+                r[label] = "N/A" if val is None else (f"{val * 100:.1f}%" if is_pct else f"{val:.2f}")
+            rows.append(r)
+        html(table(rows, cols, numeric=cols[1:], subject_key="_subject"))
+        st.caption("Named, real competitors from a small curated list. This stock is in bold.")
 
-    st.markdown("**Recent Quarterly Earnings (EPS)**")
+    html('<div class="td-section-title" style="margin-top:28px">Recent quarterly earnings</div>')
     earnings = fund.get("recent_earnings_surprises", [])
     if earnings:
         rows = []
         for e in earnings:
-            est = e.get("eps_estimate")
-            act = e.get("eps_actual")
-            surprise = e.get("surprise_pct")
-            rows.append({
-                "Period": e.get("period", "—"),
-                "EPS Estimate": _num(est) if est is not None else "N/A",
-                "EPS Actual": _num(act) if act is not None else "N/A",
-                "Surprise": _pct(surprise / 100 if isinstance(surprise, (int, float)) else None)
-                            if surprise is not None else "N/A",
-            })
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            est, act, surprise = e.get("eps_estimate"), e.get("eps_actual"), e.get("surprise_pct")
+            sur = _pct(surprise / 100) if isinstance(surprise, (int, float)) else "N/A"
+            sur_html = (f'<span class="{"td-up" if surprise >= 0 else "td-down"}">{esc(sur)}</span>'
+                        if isinstance(surprise, (int, float)) else "N/A")
+            rows.append({"Period": str(e.get("period", "")).split(" ")[0] or "N/A",
+                         "EPS estimate": _num(est), "EPS actual": _num(act), "Surprise": sur_html})
+        html(table(rows, ["Period", "EPS estimate", "EPS actual", "Surprise"],
+                   numeric=("EPS estimate", "EPS actual", "Surprise"), raw=("Surprise",)))
     else:
-        st.caption("No recent quarterly earnings data available for this ticker.")
+        st.caption("No recent quarterly earnings data for this ticker.")
 
-    st.markdown("**Key Fundamental Metrics**")
-    cols = st.columns(4)
+    html('<div class="td-section-title" style="margin-top:28px">Key metrics</div>')
     metrics = [
-        ("P/E Ratio", _num(fund.get("pe_ratio"))),
+        ("P/E ratio", _num(fund.get("pe_ratio"))),
         ("Forward P/E", _num(fund.get("forward_pe"))),
-        ("PEG Ratio", _num(fund.get("peg_ratio"))),
-        ("Price/Book", _num(fund.get("price_to_book"))),
-        ("Price/Sales", _num(fund.get("price_to_sales"))),
-        ("Revenue Growth (YoY)", _pct(fund.get("revenue_growth_yoy"))),
-        ("Earnings Growth (YoY)", _pct(fund.get("earnings_growth_yoy"))),
-        ("Gross Margin", _pct(fund.get("gross_margin"))),
-        ("Operating Margin", _pct(fund.get("operating_margin"))),
-        ("Profit Margin", _pct(fund.get("profit_margin"))),
-        ("Return on Equity", _pct(fund.get("return_on_equity"))),
-        ("Return on Assets", _pct(fund.get("return_on_assets"))),
-        ("Debt/Equity", _num(fund.get("debt_to_equity"))),
-        ("Current Ratio", _num(fund.get("current_ratio"))),
-        ("Free Cash Flow", f"{currency}{fund['free_cash_flow_b']}B" if fund.get("free_cash_flow_b") else "N/A"),
-        ("Dividend Yield", _pct(fund.get("dividend_yield"))),
-        ("Beta", _num(fund.get("beta"))),
-        ("Analyst Target", f"{currency}{_num(fund.get('analyst_target_price'))}" if fund.get("analyst_target_price") else "N/A"),
+        ("PEG ratio", _num(fund.get("peg_ratio"))),
+        ("Price / book", _num(fund.get("price_to_book"))),
+        ("Price / sales", _num(fund.get("price_to_sales"))),
+        ("Revenue growth (YoY)", _pct(fund.get("revenue_growth_yoy"))),
+        ("Earnings growth (YoY)", _pct(fund.get("earnings_growth_yoy"))),
+        ("Gross margin", _pct(fund.get("gross_margin"))),
+        ("Operating margin", _pct(fund.get("operating_margin"))),
+        ("Profit margin", _pct(fund.get("profit_margin"))),
+        ("Return on equity", _pct(fund.get("return_on_equity"))),
+        ("Return on assets", _pct(fund.get("return_on_assets"))),
+        ("Debt / equity", _num(fund.get("debt_to_equity"))),
+        ("Current ratio", _num(fund.get("current_ratio"))),
+        ("Free cash flow", f"{currency}{fund['free_cash_flow_b']}B" if fund.get("free_cash_flow_b") else "N/A"),
+        ("Dividend yield", _pct(fund.get("dividend_yield"))),
     ]
-    for i, (label, value) in enumerate(metrics):
-        with cols[i % 4]:
-            st.markdown(compact_metric(label, value), unsafe_allow_html=True)
-
-    if fund.get("business_summary"):
-        with st.expander("Business summary"):
-            st.caption(fund["business_summary"])
+    html(stats_grid(metrics, columns=4))
 
 
 _AGENT_KEYS = ["news", "fundamentals", "technical", "macro", "risk"]
@@ -773,19 +412,9 @@ _AGENT_KEYS = ["news", "fundamentals", "technical", "macro", "risk"]
 
 def _count_failed_subagents(subagent_findings: dict) -> tuple:
     """
-    How many of the 5 real subagents either errored out or hit the time
-    budget. Risk isn't counted as a "failure" when it's legitimately
-    empty (no portfolio provided in single-stock mode, which is
-    expected behavior, not a breakdown) — it only counts if it has an
-    actual error/_timed_out flag like any other agent.
-
-    Only checks the 5 known agent keys — subagent_findings is the RAW
-    dict from the parallel runner, which also carries non-agent
-    metadata (elapsed_seconds, errors, agent_timings). A real bug: an
-    earlier version iterated over every key in the dict, which counted
-    a plain float and a list as "failed subagents" alongside real ones,
-    inflating the count (e.g. showing "3/9" instead of the true count
-    out of 5).
+    How many of the 5 real subagents errored or hit the time budget. Only
+    the 5 known keys are checked: the raw findings dict also carries
+    metadata (elapsed_seconds, errors, agent_timings) that isn't an agent.
     """
     failed = 0
     for key in _AGENT_KEYS:
@@ -799,13 +428,9 @@ def _count_failed_subagents(subagent_findings: dict) -> tuple:
 
 
 def _latest_key_levels(ticker, fallback):
-    """
-    Support, resistance, price, 200-day SMA and RSI computed directly
-    from the latest price history (the same data the chart draws).
-    Falls back to the stored values if price data is unavailable.
-    """
+    """Support, resistance, price, 200-day SMA and RSI from the latest price data (same as the chart)."""
     try:
-        price_data = get_price_history(ticker)  # short-lived cache, shared with the chart
+        price_data = get_price_history(ticker)
         if price_data.get("error") or not price_data.get("closes"):
             return fallback
         tech = run_full_technical_analysis(price_data)
@@ -823,212 +448,226 @@ def _latest_key_levels(ticker, fallback):
         return fallback
 
 
-def render_single_stock_result(result):
+def _quote_header(company, ticker, sector, price_data, curr):
+    """Name, live price and the day's move: the first thing anyone looks at."""
+    meta = f"<b>{esc(ticker)}</b>" + (f" &nbsp;·&nbsp; {esc(sector)}" if sector and sector != "Unknown" else "")
+    out = f'<div class="td-quote-name">{esc(company)}</div><div class="td-quote-meta">{meta}</div>'
+
+    closes = price_data.get("closes") or []
+    if price_data.get("error") or len(closes) < 2:
+        return out + '<div class="td-price" style="font-size:1.6rem;color:inherit">Price unavailable right now</div>'
+
+    last, prev = closes[-1], closes[-2]
+    change = last - prev
+    change_pct = (change / prev * 100) if prev else 0.0
+    css = "td-up" if change >= 0 else "td-down"
+    sign = "+" if change >= 0 else "-"
+
+    tz = _market_tz(ticker)
+    last_date = price_data["dates"][-1]
+    today = datetime.now(tz).strftime("%Y-%m-%d")
+    when = "Today" if last_date == today else "Last close, " + datetime.strptime(last_date, "%Y-%m-%d").strftime("%b %d").replace(" 0", " ")
+
+    out += (f'<div class="td-price">{esc(curr)}{last:,.2f}</div>'
+            f'<div class="td-change {css}">{sign}{esc(curr)}{abs(change):,.2f} ({sign}{abs(change_pct):.2f}%)'
+            f'<span class="when">{esc(when)}</span></div>')
+    return out
+
+
+def _verdict_card(rec_data, failed_count, total_subagents):
+    rec = rec_data.get("recommendation", "HOLD")
+    confidence = rec_data.get("confidence", 0) or 0
+    score = rec_data.get("composite_score", 5)
+    try:
+        score_num = float(score)
+    except (TypeError, ValueError):
+        score_num = 5.0
+
+    ss = rec_data.get("signal_summary", {}) or {}
+    signals = [
+        ("News", ss.get("news_sentiment")),
+        ("Fundamentals", ss.get("fundamental_health")),
+        ("Technical", ss.get("technical_signal")),
+        ("Macro", ss.get("macro_environment")),
+        ("Portfolio fit", ss.get("portfolio_fit")),
+    ]
+    signal_rows = "".join(
+        f'<div class="td-signal"><span class="k">{esc(label)}</span>'
+        f'<span class="v {tone(val)}"><span class="dot"></span>{esc(pretty(val))}</span></div>'
+        for label, val in signals
+    )
+
+    updated = ""
+    updated_at = st.session_state.get("last_cached_at")
+    if SHOW_UPDATED_TIME and updated_at is not None:
+        try:
+            updated = "Updated " + updated_at.strftime("%b %d, %I:%M %p ET").replace(" 0", " ")
+        except Exception:
+            updated = ""
+    note = ""
+    if failed_count >= 3:
+        note = (f'<div class="td-disclaimer" style="color:inherit">{failed_count} of {total_subagents} research '
+                f'areas had no data this time. Details are in Agent research.</div>')
+
+    return f"""
+<div class="td-card">
+  <div class="td-verdict-row">
+    <div class="td-eyebrow" style="margin:0">TradeDesk verdict</div>
+    {rec_pill(rec)}
+  </div>
+  <div class="td-stat-pair">
+    <div style="flex:1"><div class="k">Confidence</div><div class="v">{confidence:.0%}</div>
+      <div class="td-bar"><div style="width:{min(max(confidence, 0), 1) * 100:.0f}%"></div></div></div>
+    <div style="flex:1"><div class="k">Composite score</div><div class="v">{esc(score)}<span style="font-size:16px" class="td-muted"> / 10</span></div>
+      <div class="td-bar"><div style="width:{min(max(score_num / 10, 0), 1) * 100:.0f}%"></div></div></div>
+  </div>
+  <div class="td-signals">{signal_rows}</div>
+  {note}
+  {f'<div class="td-disclaimer" style="margin-bottom:-6px">{esc(updated)}</div>' if updated else ''}
+  <div class="td-disclaimer">{esc(DISCLAIMER)}</div>
+</div>"""
+
+
+def _key_stats(fund, price_data, curr):
+    f = fund if not fund.get("error") else {}
+    pairs = [
+        ("Market cap", big_money_from_billions(f.get("market_cap_b"), curr)),
+        ("P/E ratio", _num(f.get("pe_ratio"))),
+        ("Dividend yield", _pct(f.get("dividend_yield"))),
+        ("Beta", _num(f.get("beta"))),
+        ("52-week high", money(price_data.get("high_52w"), curr)),
+        ("52-week low", money(price_data.get("low_52w"), curr)),
+        ("Average volume", big_number(price_data.get("avg_volume"))),
+        ("Analyst target", money(f.get("analyst_target_price"), curr)),
+    ]
+    return stats_grid(pairs, columns=4)
+
+
+def render_single_stock_result(result, nested: bool = False):
     rec_data = result["synthesis"]["recommendation"]
     ticker = result["ticker"]
     company = result.get("company_name", ticker)
     rec = rec_data.get("recommendation", "HOLD")
-    confidence = rec_data.get("confidence", 0)
-    score = rec_data.get("composite_score", 5)
-    curr = currency_symbol(get_price_history(ticker, days=PRICE_HISTORY_DAYS).get("currency", "USD"))
-
-    st.warning(
-        "⚠️ **Not investment advice.** This is AI-generated pattern-matching, "
-        "not a guarantee of future results. Please consult your CA or a licensed "
-        "financial adviser before making any investment decision."
-    )
-
+    price_data = get_price_history(ticker, days=PRICE_HISTORY_DAYS)
+    curr = currency_symbol(price_data.get("currency", "USD"))
+    fund = get_fundamentals(ticker)
     failed_count, total_subagents = _count_failed_subagents(result["subagent_findings"])
 
-    # ── Hero card ─────────────────────────────────────────────────
-    # A real bordered container (st.container(border=True), not a raw
-    # HTML div) — Streamlit widgets called inside a markdown-injected
-    # div don't actually nest inside it in the DOM, so a genuine card
-    # needs the native container, not a CSS hack around it.
-    #
-    # Everything lives in ONE row of columns rather than several
-    # stacked blocks — the earlier version put the badge in a columns
-    # row and then confidence/score in a separate full-width block
-    # below it, and each of those picks up Streamlit's own default
-    # spacing, which is what made the card feel oversized and empty.
-    with st.container(border=True):
-        col1, col2, col3, col4 = st.columns([3, 1, 1, 1])
-        with col1:
-            st.markdown(f"**{company} ({ticker})**")
-            st.caption(result.get("sector", ""))
-        with col2:
-            st.markdown(
-                f'<div class="rec-badge {rec}">{rec.replace("_", " ")}</div>',
-                unsafe_allow_html=True
-            )
-        with col3:
-            st.markdown(compact_metric("Confidence", f"{confidence:.0%}"), unsafe_allow_html=True)
-        with col4:
-            st.markdown(compact_metric("Composite Score", f"{score}/10"), unsafe_allow_html=True)
+    # ── Quote, chart and verdict ─────────────────────────────────────
+    left, right = st.columns([2.2, 1], gap="large")
+    with left:
+        html(_quote_header(company, ticker, result.get("sector", ""), price_data, curr))
+        st.write("")
+        if price_data.get("closes") and not price_data.get("error"):
+            render_price_chart(price_data, T, currency=curr, key=f"chart_{ticker}")
+        else:
+            st.caption("The price chart is unavailable right now.")
+        html('<div class="td-section-title" style="margin-top:6px">Key statistics</div>')
+        html(_key_stats(fund, price_data, curr))
+    with right:
+        html('<div style="height:10px"></div>')
+        html(_verdict_card(rec_data, failed_count, total_subagents))
 
-        if failed_count >= 3:
-            st.caption(
-                f"⚠️ {failed_count} of {total_subagents} research areas had no "
-                "data for this one. See Deep Research below for specifics."
-            )
-        updated_at = st.session_state.get("last_cached_at")
-        if SHOW_UPDATED_TIME and updated_at is not None:
-            try:
-                st.caption("Updated " + updated_at.strftime("%b %d, %I:%M %p ET").replace(" 0", " "))
-            except Exception:
-                pass
-
-    def render_case(items):
-        """
-        bull_case/bear_case are now a list of points. Handles the old
-        paragraph-string format too, in case a result from before this
-        change is still in session state, so it never renders blank.
-        """
-        if isinstance(items, str):
-            return items  # old format — show as-is rather than breaking
-        return "\n".join(f"- {point}" for point in items) if items else ""
-
-    tab_overview, tab_chart, tab_research, tab_method = st.tabs(
-        ["📋 Overview", "📈 Chart & Signals", "🔬 Deep Research", "🧪 Methodology"]
+    st.write("")
+    tab_overview, tab_fund, tab_research, tab_method = st.tabs(
+        ["Overview", "Fundamentals", "Agent research", "Methodology"]
     )
 
-    # ── Overview: the actual verdict and reasoning — what most people
-    # want first, now its own tab instead of buried after the chart. ──
     with tab_overview:
-        st.subheader("Executive Summary")
-        st.info(rec_data.get("executive_summary", ""))
-
-        col_bull, col_bear = st.columns(2)
+        html('<div class="td-section-title">Summary</div>')
+        html(f'<div class="td-prose" style="max-width:860px">{esc(rec_data.get("executive_summary", ""))}</div>')
+        st.write("")
+        col_bull, col_bear = st.columns(2, gap="medium")
         with col_bull:
-            st.success(f"**Bull Case**\n\n{render_case(rec_data.get('bull_case', []))}")
+            html('<div class="td-card" style="height:100%"><div class="td-case-head td-up">'
+                 '<span class="td-pill buy" style="padding:3px 8px"><span class="dot"></span></span>Bull case</div>'
+                 + bullet_list(_as_list(rec_data.get("bull_case")), "up") + "</div>")
         with col_bear:
-            st.error(f"**Bear Case**\n\n{render_case(rec_data.get('bear_case', []))}")
-
-        col_risk, col_cat = st.columns(2)
+            html('<div class="td-card" style="height:100%"><div class="td-case-head td-down">'
+                 '<span class="td-pill sell" style="padding:3px 8px"><span class="dot"></span></span>Bear case</div>'
+                 + bullet_list(_as_list(rec_data.get("bear_case")), "down") + "</div>")
+        st.write("")
+        col_risk, col_cat = st.columns(2, gap="medium")
         with col_risk:
-            st.subheader("Key Risks")
-            for r in rec_data.get("key_risks", []):
-                st.markdown(f"- {r}")
+            html('<div class="td-section-title">Key risks</div>' + bullet_list(rec_data.get("key_risks", [])))
         with col_cat:
-            st.subheader("Catalysts to Watch")
-            for c in rec_data.get("catalysts_to_watch", []):
-                st.markdown(f"- {c}")
+            html('<div class="td-section-title">Catalysts to watch</div>' + bullet_list(rec_data.get("catalysts_to_watch", [])))
+        if not fund.get("error") and fund.get("business_summary"):
+            html(f'<div class="td-section-title" style="margin-top:12px">About {esc(company)}</div>'
+                 f'<div class="td-prose td-muted" style="font-size:14.5px;max-width:860px">{esc(fund["business_summary"])}</div>')
 
-    # ── Chart & Signals ──────────────────────────────────────────────
-    with tab_chart:
-        col_chart, col_signals = st.columns([4, 1])
-        with col_chart:
-            chart_controls = st.columns([1, 2])
-            with chart_controls[0]:
-                chart_type = st.radio(
-                    "View", ["Line", "Candlestick"], horizontal=True,
-                    key=f"chart_type_{ticker}", label_visibility="collapsed",
-                )
-            with chart_controls[1]:
-                overlays = st.multiselect(
-                    "Indicators", ["SMA 20", "SMA 50", "SMA 200", "Bollinger Bands", "Support/Resistance"],
-                    default=[], key=f"overlays_{ticker}",
-                    label_visibility="collapsed", placeholder="Add indicators…",
-                )
-            show_volume = st.checkbox("Show volume", value=True, key=f"vol_{ticker}")
-            fig = price_chart(ticker, chart_type=chart_type, overlays=overlays, show_volume=show_volume)
-            if fig:
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.caption("Price chart unavailable")
+    with tab_fund:
+        render_quarterly_and_fundamentals(ticker, currency=curr)
 
-        with col_signals:
-            st.caption("Signal Summary")
-            ss = rec_data.get("signal_summary", {})
-            signals = [
-                ("News",       ss.get("news_sentiment")),
-                ("Fundamental", ss.get("fundamental_health")),
-                ("Technical",  ss.get("technical_signal")),
-                ("Macro",      ss.get("macro_environment")),
-                ("Portfolio",  ss.get("portfolio_fit")),
-            ]
-            for label, val in signals:
-                st.markdown(
-                    f'<div style="font-size:12px; margin-bottom:6px;">'
-                    f'<span style="color:#6B7280;">{label}</span><br>{signal_pill(label, val)}</div>',
-                    unsafe_allow_html=True,
-                )
-
-    # ── Deep Research: the raw material behind the verdict ──────────
     with tab_research:
         conflicts = rec_data.get("key_conflicts", [])
         if conflicts:
-            with st.expander("⚖️ Where the Signals Disagreed"):
-                for c in conflicts:
-                    st.markdown(f"- {c}")
-
+            html('<div class="td-section-title">Where the signals disagreed</div>' + bullet_list(conflicts))
+            st.write("")
         findings = result["subagent_findings"]
-        subagent_tabs = st.tabs(["📰 News", "📊 Fundamentals", "📈 Technical", "🌍 Macro", "⚖️ Risk"])
-        agent_keys = ["news", "fundamentals", "technical", "macro", "risk"]
-        for tab, key in zip(subagent_tabs, agent_keys):
-            with tab:
+        agent_tabs = st.tabs(["News", "Fundamentals", "Technical", "Macro", "Risk"])
+        for agent_tab, key in zip(agent_tabs, _AGENT_KEYS):
+            with agent_tab:
                 data = findings.get(key, {})
                 if key == "technical" and isinstance(data, dict) and not data.get("error"):
-                    # Show price levels computed from the latest price data,
-                    # so they always agree with the chart.
                     data = {**data, "key_levels": _latest_key_levels(ticker, data.get("key_levels"))}
                 if data:
                     render_subagent_finding(data, currency=curr)
+                elif key == "risk":
+                    st.caption("Risk looks at how a stock fits a portfolio. Tick \"Include portfolio context\" to run it.")
                 else:
-                    st.caption("No data available")
-                if key == "fundamentals":
-                    st.divider()
-                    render_quarterly_and_fundamentals(ticker, currency=curr)
+                    st.caption("No data available.")
 
-    # ── Methodology: how the answer was produced, for anyone who wants
-    # to verify or audit it, not something everyone needs to see first ──
     with tab_method:
+        html('<div class="td-prose td-muted" style="font-size:14.5px;max-width:860px;margin-bottom:18px">'
+             'Five research agents (news, fundamentals, technical, macro, risk) work in parallel, each with its own '
+             'tools and data. A lead agent weighs their findings, resolves conflicts and makes the call. Rule-based '
+             'checks then confirm every number matches the source data before anything is shown.</div>')
+        evaluator = TradeDeskevaluator()
+        eval_result = evaluator.evaluate(result["synthesis"], result["subagent_findings"], verbose=False)
+        html('<div class="td-section-title">Reliability check</div>')
+        html(stats_grid([
+            ("Overall", f"{eval_result['overall_score']}/10", "Passed" if eval_result["passed"] else "Below threshold"),
+            ("Completeness", f"{eval_result['completeness_score']}/10"),
+            ("Consistency", f"{eval_result['consistency_score']}/10"),
+            ("Signal alignment", f"{eval_result['conflict_score']}/10"),
+            ("Clarity", f"{eval_result['structure_score']}/10"),
+        ], columns=5))
+        st.write("")
         thinking = result["synthesis"].get("thinking", "")
         if thinking:
-            with st.expander(f"📝 Detailed Reasoning ({len(thinking):,} chars)"):
-                snippet = thinking[:2000]
-                for paragraph in snippet.split("\n\n"):
+            with st.expander("Lead analyst's reasoning"):
+                for paragraph in thinking[:2000].split("\n\n"):
                     if paragraph.strip():
-                        st.write(paragraph.strip())
+                        html(f'<div class="td-prose" style="font-size:14.5px;margin-bottom:10px">{esc(paragraph.strip())}</div>')
                 if len(thinking) > 2000:
-                    st.caption("… truncated, download the full report for the complete trace")
-
-        evaluator = TradeDeskevaluator()
-        eval_result = evaluator.evaluate(
-            result["synthesis"], result["subagent_findings"], verbose=False
-        )
-        with st.expander(f"✅ Analysis Reliability Score: {eval_result['overall_score']}/10 "
-                         f"({'PASSED' if eval_result['passed'] else 'BELOW THRESHOLD'})"):
-            col1, col2, col3, col4 = st.columns(4)
-            with col1:
-                st.markdown(compact_metric("Completeness", f"{eval_result['completeness_score']}/10"), unsafe_allow_html=True)
-            with col2:
-                st.markdown(compact_metric("Consistency", f"{eval_result['consistency_score']}/10"), unsafe_allow_html=True)
-            with col3:
-                st.markdown(compact_metric("Signal Alignment", f"{eval_result['conflict_score']}/10"), unsafe_allow_html=True)
-            with col4:
-                st.markdown(compact_metric("Clarity", f"{eval_result['structure_score']}/10"), unsafe_allow_html=True)
-
+                    st.caption("Shortened here. Download the full report for the complete reasoning.")
         report_json = json.dumps(result["report"], indent=2, default=str)
         st.download_button(
-            "⬇️ Download Full Report (JSON)",
+            "Download full report (JSON)",
             data=report_json,
             file_name=f"tradedesk_{ticker}_{result['report']['report_id']}.json",
             mime="application/json",
+            key=f"dl_{ticker}",
         )
 
-    render_feedback_box(ticker, rec, result["synthesis"].get("generated_at", ""))
+    if not nested:
+        st.write("")
+        render_feedback_box(ticker, rec, result["synthesis"].get("generated_at", ""))
+
+
+def _as_list(items):
+    """bull_case/bear_case are lists now; older cached results may hold a paragraph."""
+    if isinstance(items, str):
+        return [items]
+    return items or []
 
 
 _MAX_FEEDBACK_PER_SESSION = 5
 
 
 def render_feedback_box(ticker, recommendation, analysis_time):
-    """
-    A small "something look wrong?" form under each result. This is the
-    human check on the system: real users flagging results that look off,
-    saved for review. One report per result, a few per browser session.
-    """
+    """'Something look wrong?' form: the human check on the system."""
     sent = st.session_state.setdefault("feedback_sent", [])
     result_key = f"{ticker}|{analysis_time}"
 
@@ -1054,58 +693,113 @@ def render_feedback_box(ticker, recommendation, analysis_time):
 
 
 def render_portfolio_result(result):
-    st.warning(
-        "⚠️ **Not investment advice.** This is AI-generated pattern-matching, "
-        "not a guarantee of future results. Please consult your CA or a licensed "
-        "financial adviser before making any investment decision."
-    )
-    st.subheader("Portfolio Analysis Summary")
     recs = result["recommendations"]
     avg = result["portfolio_avg_score"]
 
-    # Summary table
+    html('<div class="td-hero"><h1 style="font-size:3rem !important">Portfolio analysis</h1></div>')
+    counts = {"BUY": 0, "HOLD": 0, "SELL": 0}
+    for r in recs.values():
+        counts["BUY" if "BUY" in r else "SELL" if "SELL" in r else "HOLD"] += 1
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        html(stat_card("Average score", f"{avg} / 10"))
+    with c2:
+        html(stat_card("Buy calls", str(counts["BUY"])))
+    with c3:
+        html(stat_card("Hold calls", str(counts["HOLD"])))
+    with c4:
+        html(stat_card("Sell calls", str(counts["SELL"])))
+    st.write("")
+
     rows = []
     for ticker, rec in recs.items():
-        ind_result = result["individual_results"][ticker]
-        rec_data = ind_result["synthesis"]["recommendation"]
+        ind = result["individual_results"][ticker]
+        rd = ind["synthesis"]["recommendation"]
         rows.append({
             "Ticker": ticker,
-            "Recommendation": rec,
-            "Score": rec_data.get("composite_score", 5),
-            "Confidence": f"{rec_data.get('confidence', 0):.0%}",
-            "Sector": ind_result.get("sector", ""),
+            "Company": ind.get("company_name", ""),
+            "Verdict": rec_pill(rec),
+            "Score": f"{rd.get('composite_score', 5)} / 10",
+            "Confidence": f"{rd.get('confidence', 0):.0%}",
+            "Sector": ind.get("sector", ""),
         })
+    html(table(rows, ["Ticker", "Company", "Verdict", "Score", "Confidence", "Sector"],
+               numeric=("Score", "Confidence"), raw=("Verdict",)))
+    html(f'<div class="td-disclaimer">{esc(DISCLAIMER)}</div>')
+    st.write("")
 
-    df = pd.DataFrame(rows)
-    st.dataframe(df, use_container_width=True, hide_index=True)
-    st.metric("Portfolio Average Score", f"{avg}/10")
-    st.divider()
-
+    html('<div class="td-section-title">Each holding</div>')
     for ticker in recs:
-        with st.expander(f"{ticker} — {recs[ticker]}"):
-            render_single_stock_result(result["individual_results"][ticker])
+        with st.expander(f"{ticker}  ·  {recs[ticker].replace('_', ' ')}"):
+            render_single_stock_result(result["individual_results"][ticker], nested=True)
 
 
-# NOTE: caption used to end with "· Powered by Claude API" — removed from
-# the visible UI per request; the model provider is still fully documented
-# in config.py and the study guide, just not surfaced to end users.
-st.markdown(
-    '<div class="td-masthead"><h1>📈 TradeDesk</h1>'
-    '<p>Multi-Subagent Equity Research &amp; Portfolio Intelligence</p></div>',
-    unsafe_allow_html=True,
-)
+def render_landing():
+    html("""
+<div class="td-hero" style="margin-top:28px">
+  <div class="td-eyebrow">AI equity research</div>
+  <h1>Research a stock<br><em>in seconds.</em></h1>
+  <p class="lead">Five AI analysts cover the news, fundamentals, technicals, macro picture and risk at the same
+  time. A lead analyst weighs it all into one clear call: buy, hold or sell.</p>
+</div>""")
+    st.write("")
+    html('<div class="td-eyebrow" style="margin-top:22px">Start with a popular stock</div>')
+    with st.container(key="td_chips"):
+        for row_start in (0, 4):
+            cols = st.columns(4, gap="small")
+            for col, (t, name) in zip(cols, POPULAR[row_start:row_start + 4]):
+                with col:
+                    st.button(f"**{t}**  {name}", key=f"chip_{t}", on_click=start_analysis, args=(t,),
+                              use_container_width=True)
+    st.caption("Or search any US or Indian (NSE / BSE) stock from the sidebar.")
 
-# st.button() only returns True for the single rerun triggered by the click
-# itself — any later rerun (e.g. toggling the chart's Line/Candlestick radio)
-# sees run_button as False again. Without storing the result, that would
-# discard the whole analysis and drop back to the landing page. Session state
-# keeps the last result alive across those reruns, and a fresh click only
-# happens when run_button is actually True, so chart interactions never
-# re-trigger the (expensive) analysis.
-if "last_result" not in st.session_state:
-    st.session_state.last_result = None
-    st.session_state.last_mode = None
+    st.write("")
+    html('<div class="td-section-title" style="margin-top:34px">How it works</div>')
+    steps = [
+        ("01", "Five specialists, in parallel",
+         "News, fundamentals, technicals, macro and risk agents each research the stock with their own live data sources."),
+        ("02", "One lead analyst decides",
+         "A stronger model weighs every finding, resolves conflicts between them and makes a single call with a confidence level."),
+        ("03", "Checked before you see it",
+         "Every number is computed in code and verified against the data. A result that fails the checks is never shown."),
+    ]
+    cols = st.columns(3, gap="medium")
+    for col, (num, title, body) in zip(cols, steps):
+        with col:
+            html(f'<div class="td-card td-step"><div class="num">{num}</div><div class="title">{esc(title)}</div>'
+                 f'<div class="body">{esc(body)}</div></div>')
 
+    st.write("")
+    html(stats_grid([("Coverage", "5 research areas"), ("Markets", "US and India"),
+                     ("Cost to try", "Free, no signup"), ("Charts", "14 indicators")], columns=4))
+
+
+def render_progress(container, ticker, statuses):
+    rows = []
+    for agent, label in AGENT_LABELS.items():
+        s = statuses.get(agent)
+        if s is None:
+            state, css = "Waiting", ""
+        elif "✓" in str(s):
+            state, css = "Done", "done"
+        elif "✗" in str(s) or "fail" in str(s).lower() or "error" in str(s).lower():
+            state, css = "No data", ""
+        else:
+            state, css = "Researching", "run"
+        rows.append(f'<div class="td-agent-row"><span>{esc(label)}</span><span class="s {css}">{state}</span></div>')
+    container.markdown(
+        f'<div class="td-card" style="max-width:520px"><div class="td-eyebrow">Researching {esc(ticker)}</div>'
+        + "".join(rows) + "</div>", unsafe_allow_html=True)
+
+
+def render_footer():
+    html(f'<div class="td-footer">TradeDesk &nbsp;·&nbsp; {esc(DISCLAIMER)}</div>')
+
+
+# ── Run an analysis ───────────────────────────────────────────────────────────
+# st.button only returns True for the click's own rerun, so the result is kept
+# in session state. Chart and tab interactions then redraw from that stored
+# result instead of re-running (or losing) the analysis.
 if run_button or st.session_state.pop("auto_run_requested", False):
     analysis_just_finished = False
     bucket = get_user_bucket(
@@ -1116,72 +810,52 @@ if run_button or st.session_state.pop("auto_run_requested", False):
     if not bucket.try_consume():
         wait_minutes = max(1, int(bucket.seconds_until_next_token() / 60) + 1)
         st.error(
-            f"You've hit your request limit for now ({RATE_LIMIT_BUCKET_CAPACITY} analyses). "
-            f"Try again in about {wait_minutes} minute(s), or check back later — "
-            "this resets gradually, not all at once."
+            f"You've reached the limit for now ({RATE_LIMIT_BUCKET_CAPACITY} analyses). "
+            f"Try again in about {wait_minutes} minute(s). It resets gradually, not all at once."
         )
         st.stop()
 
-    if mode == "Single Stock":
+    if mode == MODE_STOCK:
         if not ticker_input:
             st.error("Please enter a ticker symbol.")
             st.stop()
         if not is_supported_ticker(ticker_input):
             st.error(
-                "TradeDesk currently supports **US** stocks (e.g. `AAPL`, `NVDA`) "
-                "and **Indian** stocks on NSE/BSE (e.g. `RELIANCE.NS`, `TCS.BO`) only. "
-                "Other exchanges aren't supported yet."
+                "TradeDesk supports **US** stocks (e.g. `AAPL`, `NVDA`) and **Indian** stocks on "
+                "NSE / BSE (e.g. `RELIANCE.NS`, `TCS.BO`). Other exchanges aren't supported yet."
             )
             st.stop()
 
-        # Confirm this is an actual, tradeable ticker BEFORE spending any AI
-        # API calls or search credits on it. Without this check, typing a
-        # person's name (or any garbage) still ran the full 5-agent +
-        # synthesis pipeline, burning real cost and cycles, and the models
-        # would sometimes fabricate a confident-looking recommendation from
-        # zero real data instead of clearly failing. This check costs one
-        # cheap Yahoo Finance lookup, not an AI call.
-        with st.spinner(f"Checking that {ticker_input} is a real ticker..."):
+        # Confirm this is a real, tradeable ticker before spending any AI
+        # calls on it. One cheap Yahoo Finance lookup, not an AI call.
+        with st.spinner(f"Checking {ticker_input}..."):
             precheck = get_price_history(ticker_input, days=5)
         if precheck.get("error") or not precheck.get("closes"):
             genuinely_invalid = not precheck.get("_transient_fetch_failure")
-
             if precheck.get("_transient_fetch_failure"):
-                # Before trusting "transient," confirm Yahoo Finance itself
-                # is actually reachable right now by checking a ticker that
-                # is definitely real. If AAPL succeeds, the original failure
-                # wasn't a platform-wide issue — it really was this specific
-                # ticker (yfinance's error for "no such ticker" can look
-                # identical to a rate-limit failure, so this is the only
-                # reliable way to tell them apart).
+                # If a definitely-real ticker works, the failure was this ticker.
                 reference_check = get_price_history("AAPL", days=5)
                 if reference_check.get("closes"):
                     genuinely_invalid = True
-
             if genuinely_invalid:
                 st.error(
-                    f"**\"{ticker_input}\"** doesn't match a real, tradeable stock. "
-                    "Double-check the ticker symbol, for Indian stocks remember the "
-                    "`.NS` or `.BO` suffix, e.g. `RELIANCE.NS`."
+                    f"**{ticker_input}** doesn't match a real, tradeable stock. Double-check the symbol. "
+                    "For Indian stocks, add `.NS` or `.BO`, e.g. `RELIANCE.NS`."
                 )
             else:
                 st.error(
-                    f"Couldn't fetch data for **\"{ticker_input}\"** right now, "
-                    "this is likely a temporary issue with the market data source, "
-                    "not a problem with the ticker itself. Please wait a moment and try again."
+                    f"Couldn't fetch data for **{ticker_input}** right now. This is likely a temporary issue "
+                    "with the market data source, not the ticker. Please try again in a moment."
                 )
             st.stop()
 
         status_container = st.empty()
-        progress_bar = st.progress(0)
         agent_statuses = {}
+        render_progress(status_container, ticker_input, agent_statuses)
 
         def update_status(agent_name, status):
             agent_statuses[agent_name] = status
-            lines = "\n".join(f"- **{k}**: {v}" for k, v in agent_statuses.items())
-            status_container.markdown(f"**Running subagents...**\n\n{lines}")
-            done = sum(1 for v in agent_statuses.values() if "✓" in str(v))
-            progress_bar.progress(min(done / 5, 1.0))
+            render_progress(status_container, ticker_input, agent_statuses)
 
         def _run_real_analysis():
             td = TradeDesk()
@@ -1193,17 +867,14 @@ if run_button or st.session_state.pop("auto_run_requested", False):
             )
 
         try:
-            with st.spinner(f"Getting analysis for {ticker_input}..."):
+            with st.spinner(f"Getting the analysis for {ticker_input}..."):
                 result, was_cached, cached_at = analysis_cache.get_or_compute(
                     ticker_input, _run_real_analysis,
                     portfolio=portfolio_for_analysis,
                     force_refresh=force_refresh,
-                    # Live price from the ticker check above: lets the cache
-                    # refresh early if the stock has moved sharply.
                     current_price=precheck.get("current_price"),
                 )
             status_container.empty()
-            progress_bar.empty()
             st.session_state.last_result = result
             st.session_state.last_mode = "single"
             st.session_state.last_was_cached = was_cached
@@ -1211,26 +882,20 @@ if run_button or st.session_state.pop("auto_run_requested", False):
             analysis_just_finished = True
         except ConcurrencyLimitExceeded:
             status_container.empty()
-            progress_bar.empty()
-            st.error(
-                "🚦 We're at heavy traffic right now (too many analyses running at once). "
-                "Please try again in about 30 minutes."
-            )
+            st.error("TradeDesk is busy right now (too many analyses running at once). "
+                     "Please try again in about 30 minutes.")
         except budget_guard.BudgetExceeded:
             status_container.empty()
-            progress_bar.empty()
             st.error(budget_guard.USER_MESSAGE)
         except Exception as e:
             status_container.empty()
-            progress_bar.empty()
-            # Full details go to the server log, not to the public page.
             print(f"  [app] Analysis failed for {ticker_input}: {type(e).__name__}: {e}")
             if isinstance(e, RuntimeError) and "could not be completed reliably" in str(e):
                 st.error(str(e))
             else:
                 st.error("Something went wrong while analysing this stock. Please try again in a moment.")
 
-    else:
+    elif mode == MODE_PORTFOLIO:
         if not portfolio_input:
             st.error("Please enter at least one holding.")
             st.stop()
@@ -1238,22 +903,16 @@ if run_button or st.session_state.pop("auto_run_requested", False):
         if unsupported:
             st.error(
                 f"These tickers aren't from a supported market: {', '.join(unsupported)}. "
-                "TradeDesk currently supports US stocks and Indian NSE/BSE stocks "
-                "(`.NS` / `.BO` suffix) only."
+                "TradeDesk supports US stocks and Indian NSE / BSE stocks (`.NS` / `.BO`)."
             )
             st.stop()
 
         with st.spinner("Checking that all tickers are real..."):
             precheck_results = {t: get_price_history(t, days=5) for t in portfolio_input}
-            invalid = [
-                t for t, data in precheck_results.items()
-                if data.get("error") or not data.get("closes")
-            ]
+            invalid = [t for t, data in precheck_results.items() if data.get("error") or not data.get("closes")]
         if invalid:
-            st.error(
-                f"These don't match real, tradeable stocks: {', '.join(invalid)}. "
-                "Double-check the tickers before running the analysis."
-            )
+            st.error(f"These don't match real, tradeable stocks: {', '.join(invalid)}. "
+                     "Double-check them before running the analysis.")
             st.stop()
 
         try:
@@ -1262,19 +921,14 @@ if run_button or st.session_state.pop("auto_run_requested", False):
             st.error(budget_guard.USER_MESSAGE)
             st.stop()
 
-        with st.spinner("Analyzing portfolio..."):
+        with st.spinner("Analyzing your portfolio..."):
             if not analysis_cache.try_acquire_concurrency_slot():
-                st.error(
-                    "🚦 We're at heavy traffic right now (too many analyses running at once). "
-                    "Please try again in about 30 minutes."
-                )
+                st.error("TradeDesk is busy right now (too many analyses running at once). "
+                         "Please try again in about 30 minutes.")
             else:
                 try:
                     td = TradeDesk()
-                    result = td.analyze_portfolio(
-                        portfolio=portfolio_input,
-                        verbose=False,
-                    )
+                    result = td.analyze_portfolio(portfolio=portfolio_input, verbose=False)
                     st.session_state.last_result = result
                     st.session_state.last_mode = "portfolio"
                     analysis_just_finished = True
@@ -1284,41 +938,25 @@ if run_button or st.session_state.pop("auto_run_requested", False):
                 finally:
                     analysis_cache.release_concurrency_slot()
 
-    # A fresh analysis draws spinners and a progress bar above the result.
-    # Those are gone on the next rerun, so the result's tabs sit at a
-    # different position on the page and the browser treats them as new
-    # tabs, snapping back to "Overview" the first time any chart control
-    # (e.g. Line/Candlestick) is touched. Rerunning once here means the
-    # result is ALWAYS drawn from session state, in the same position, so
-    # the selected tab survives. Errors skip this, so they stay visible.
+    # Rerun once so the result is always drawn from session state, in the
+    # same position, and the selected tab survives later interactions.
     if analysis_just_finished:
         st.rerun()
 
-# ── Screener: discovery/filtering across the whole ticker universe ──────────
-if mode == "🔎 Screener":
-    st.title("🔎 Screener")
-    st.caption("Filter across the whole ticker universe by real fundamental "
-               "and technical metrics, then click into any result for the "
-               "full 5-agent deep analysis.")
 
-    progress_caption = st.empty()
-    progress_bar = st.empty()
+# ── Screener ──────────────────────────────────────────────────────────────────
+if mode == MODE_SCREENER:
+    html('<div class="td-hero"><h1 style="font-size:3rem !important">Screener</h1>'
+         '<p class="lead" style="font-size:16px">Filter the whole ticker universe by real fundamental and '
+         'technical metrics, then run the full analysis on any result.</p></div>')
+    st.write("")
 
     snapshot = screener.get_or_build_snapshot()
-    progress_caption.empty()
-    progress_bar.empty()
 
     if not snapshot:
-        st.info(
-            "📅 Today's screener data isn't ready yet — it updates automatically every "
-            "morning. Check back shortly, or try again in a little while."
-        )
+        st.info("Today's screener data isn't ready yet. It updates automatically every morning, "
+                "so please check back shortly.")
     else:
-        # One-click presets — set the sliders below to a known
-        # combination instead of dragging each one manually. Clicking
-        # a preset also resets any OTHER filter back to "no filter",
-        # so a previous preset's value doesn't linger and quietly
-        # narrow results in a way that isn't visible anymore.
         _SCREENER_FILTER_DEFAULTS = {
             "screener_pe": 300, "screener_growth": -30, "screener_rsi": (0, 100),
             "screener_pricechg": (-80, 200), "screener_dividend": 0,
@@ -1329,33 +967,27 @@ if mode == "🔎 Screener":
             for key, default in _SCREENER_FILTER_DEFAULTS.items():
                 st.session_state[key] = preset.get(key, default)
 
-        st.caption("Quick filters")
+        html('<div class="td-eyebrow">Quick filters</div>')
         preset_cols = st.columns(len(screener.SCREENER_PRESETS))
         for col, preset_name in zip(preset_cols, screener.SCREENER_PRESETS.keys()):
             with col:
-                st.button(preset_name, on_click=_apply_screener_preset,
-                         args=(preset_name,), use_container_width=True)
+                st.button(strip_emoji(preset_name), on_click=_apply_screener_preset,
+                          args=(preset_name,), use_container_width=True, key=f"preset_{strip_emoji(preset_name)}")
 
-        col1, col2 = st.columns(2)
-        with col1:
-            market_filter = st.selectbox("Market", ["All", "US", "India"], key="screener_market")
-        with col2:
-            sector_options = ["All"] + screener.get_sectors(snapshot)
-            sector_filter = st.selectbox("Sector", sector_options, key="screener_sector")
-
-        col3, col4 = st.columns(2)
-        with col3:
-            pe_max = st.slider("Max P/E ratio", 0, 300, 300, key="screener_pe")
-        with col4:
-            min_growth_pct = st.slider("Min revenue growth (%)", -30, 100, -30, key="screener_growth")
-
-        col5, col6 = st.columns(2)
-        with col5:
-            rsi_range = st.slider("RSI range", 0, 100, (0, 100), key="screener_rsi")
-        with col6:
-            price_change_range = st.slider("Price change % range", -80, 200, (-80, 200), key="screener_pricechg")
-
-        min_dividend_pct = st.slider("Min dividend yield (%)", 0, 10, 0, key="screener_dividend")
+        st.write("")
+        with st.container(border=True):
+            col1, col2, col3 = st.columns(3, gap="large")
+            with col1:
+                market_filter = st.selectbox("Market", ["All", "US", "India"], key="screener_market")
+                pe_max = st.slider("Max P/E ratio", 0, 300, 300, key="screener_pe")
+            with col2:
+                sector_options = ["All"] + screener.get_sectors(snapshot)
+                sector_filter = st.selectbox("Sector", sector_options, key="screener_sector")
+                min_growth_pct = st.slider("Min revenue growth (%)", -30, 100, -30, key="screener_growth")
+            with col3:
+                min_dividend_pct = st.slider("Min dividend yield (%)", 0, 10, 0, key="screener_dividend")
+                rsi_range = st.slider("RSI range", 0, 100, (0, 100), key="screener_rsi")
+            price_change_range = st.slider("Price change range (%)", -80, 200, (-80, 200), key="screener_pricechg")
 
         filtered = screener.filter_snapshot(
             snapshot,
@@ -1370,11 +1002,9 @@ if mode == "🔎 Screener":
             min_dividend_yield=(min_dividend_pct / 100) if min_dividend_pct > 0 else None,
         )
 
-        st.markdown(f"**{len(filtered)} match(es)**")
+        st.write("")
+        html(f'<div class="td-section-title">{len(filtered)} {"match" if len(filtered) == 1 else "matches"}</div>')
         if filtered:
-            # Reuses the snapshot's own current_price for every ticker
-            # (already fetched to build the snapshot) instead of a
-            # second network call per row just to check accuracy.
             price_lookup = {row["ticker"]: row["current_price"] for row in snapshot
                             if row.get("current_price") is not None}
             per_ticker_accuracy = accuracy_tracker.compute_per_ticker_accuracy(price_lookup)
@@ -1384,156 +1014,140 @@ if mode == "🔎 Screener":
                 curr = currency_symbol(row.get("currency", "USD"))
                 acc = per_ticker_accuracy.get(row["ticker"])
                 if acc and acc["accuracy_pct"] is not None:
-                    track_record_display = f"{acc['accuracy_pct']:.0f}% ({acc['judged_count']} calls)"
+                    track = f"{acc['accuracy_pct']:.0f}% ({acc['judged_count']} calls)"
                 elif acc:
-                    track_record_display = f"Analyzed {acc['times_analyzed']}x, too new to judge"
+                    track = f"Analyzed {acc['times_analyzed']}x, too new to judge"
                 else:
-                    track_record_display = "Not yet analyzed"
+                    track = "Not yet analyzed"
+                chg = row.get("price_change_pct")
+                chg_html = (f'<span class="{"td-up" if chg >= 0 else "td-down"}">{chg:+.1f}%</span>'
+                            if chg is not None else "N/A")
                 display_rows.append({
                     "Ticker": row["ticker"],
                     "Company": row.get("company_name", ""),
                     "Sector": row.get("sector", ""),
-                    "Price": f"{curr}{row['current_price']:.2f}" if row.get("current_price") is not None else "N/A",
+                    "Price": f"{curr}{row['current_price']:,.2f}" if row.get("current_price") is not None else "N/A",
                     "P/E": f"{row['pe_ratio']:.1f}" if row.get("pe_ratio") is not None else "N/A",
                     "RSI": f"{row['rsi']:.1f}" if row.get("rsi") is not None else "N/A",
-                    "Rev Growth": f"{row['revenue_growth_yoy'] * 100:.1f}%" if row.get("revenue_growth_yoy") is not None else "N/A",
-                    "Price Chg": f"{row['price_change_pct']:+.1f}%" if row.get("price_change_pct") is not None else "N/A",
-                    "Our Track Record": track_record_display,
+                    "Rev growth": f"{row['revenue_growth_yoy'] * 100:.1f}%" if row.get("revenue_growth_yoy") is not None else "N/A",
+                    "Price chg": chg_html,
+                    "Track record": track,
                 })
-            st.dataframe(pd.DataFrame(display_rows), hide_index=True, use_container_width=True)
+            html(table(display_rows,
+                       ["Ticker", "Company", "Sector", "Price", "P/E", "RSI", "Rev growth", "Price chg", "Track record"],
+                       numeric=("Price", "P/E", "RSI", "Rev growth", "Price chg"), raw=("Price chg",), scroll=True))
 
-            selected_ticker = st.selectbox(
-                "Pick a result to run the full deep analysis on",
-                [r["ticker"] for r in filtered], key="screener_pick",
-            )
-            if st.button("Send to Single Stock analysis"):
-                st.session_state["ticker_symbol_input"] = selected_ticker
-                st.success(f"'{selected_ticker}' is ready. Switch to **Single Stock** mode above "
-                           "and click Run Analysis.")
+            st.write("")
+            pick_col, btn_col, _ = st.columns([1.3, 1, 1.7], vertical_alignment="bottom")
+            with pick_col:
+                selected_ticker = st.selectbox("Analyze a result", [r["ticker"] for r in filtered], key="screener_pick")
+            with btn_col:
+                st.button(f"Analyze {selected_ticker}", type="primary", on_click=start_analysis,
+                          args=(selected_ticker,), use_container_width=True)
         else:
-            st.caption("No stocks match these filters — try loosening them.")
+            st.caption("No stocks match these filters. Try loosening them.")
 
-        st.divider()
-        st.caption(
-            "This data refreshes automatically every morning. Manual refresh has been "
-            "turned off here on purpose, rebuilding this list makes thousands of requests "
-            "to the market data source, which is only safe to do on a schedule, not from "
-            "someone's browser."
-        )
+        st.caption("This data refreshes automatically every morning. Manual refresh is off on purpose: "
+                   "rebuilding the list makes thousands of market data requests, which is only safe on a schedule.")
+    render_footer()
 
-# ── Track Record: usage + accuracy, rendered immediately when selected ──────
-if mode == "📊 Track Record":
-    st.title("📊 Track Record")
-    st.caption("The receipts — how much this has actually been used, "
-               "and how the recommendations have held up so far.")
-    st.warning(
-        "⚠️ **Not investment advice.** These numbers describe past pattern-matching, "
-        "not a guarantee of future results. Please consult your CA or a licensed "
-        "financial adviser before making any investment decision."
-    )
+# ── Track record ──────────────────────────────────────────────────────────────
+elif mode == MODE_TRACK:
+    html('<div class="td-hero"><h1 style="font-size:3rem !important">Track record</h1>'
+         '<p class="lead" style="font-size:16px">How much TradeDesk has been used, and how its calls have '
+         'actually held up so far.</p></div>')
+    st.write("")
 
     usage = analysis_cache.cache_stats()
-    st.metric("Total analyses run", usage["total_analyses"])
-
-    if usage["most_popular"]:
-        st.markdown("**Most-analyzed tickers**")
-        for ticker, count in usage["most_popular"]:
-            st.markdown(f"- {ticker}: {count} time(s)")
-    else:
-        st.caption("No analyses recorded yet.")
-
-    st.divider()
-    st.subheader("Accuracy")
-    st.caption(
-        "A recommendation only gets checked once it's had at least a week to "
-        "play out. BUY/SELL need at least a 2% move in the right direction to "
-        "count as correct; HOLD counts as correct if price stayed within 5%. "
-        "This is a simple, transparent directional check, not a full "
-        "quantitative backtest."
-    )
-
     with st.spinner("Checking recommendations against real price history..."):
         report = accuracy_tracker.compute_track_record()
 
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        html(stat_card("Analyses run", f"{usage['total_analyses']:,}"))
+    with c2:
+        acc = report.get("accuracy_pct")
+        html(stat_card("Directional accuracy", f"{acc}%" if acc is not None else "N/A",
+                       f"{report['total_checked']} calls checked"))
+    with c3:
+        html(stat_card("Correct calls", str(report.get("correct", 0))))
+    with c4:
+        html(stat_card("Incorrect calls", str(report.get("incorrect", 0))))
+
+    st.write("")
+    left, right = st.columns([1, 1.6], gap="large")
+    with left:
+        html('<div class="td-section-title">Most analyzed</div>')
+        if usage["most_popular"]:
+            html(table([{"Ticker": t, "Analyses": c} for t, c in usage["most_popular"]],
+                       ["Ticker", "Analyses"], numeric=("Analyses",)))
+        else:
+            st.caption("No analyses recorded yet.")
+    with right:
+        html('<div class="td-section-title">How calls are judged</div>')
+        html('<div class="td-prose td-muted" style="font-size:14.5px">A recommendation is only checked once it has '
+             'had at least a week to play out. Buy and sell calls need at least a 2% move in the right direction to '
+             'count as correct. A hold counts as correct if the price stayed within 5%. It is a simple, transparent '
+             'directional check, not a full backtest.</div>')
+        if report.get("inconclusive"):
+            st.caption(f"{report['inconclusive']} call(s) were too close to judge and aren't counted in the accuracy.")
+
     if report["total_checked"] == 0:
-        st.info(
-            "Nothing old enough to check yet. Recommendations need at least "
-            "7 days of real market history before they can be judged."
-        )
+        st.info("Nothing is old enough to check yet. Recommendations need at least 7 days of market history.")
     else:
-        col1, col2, col3 = st.columns(3)
-        col1.metric(
-            "Directional accuracy",
-            f"{report['accuracy_pct']}%" if report["accuracy_pct"] is not None else "N/A",
-        )
-        col2.metric("Correct calls", report["correct"])
-        col3.metric("Incorrect calls", report["incorrect"])
-        if report["inconclusive"]:
-            st.caption(f"{report['inconclusive']} call(s) were too close to "
-                       f"call either way and aren't counted in the accuracy %.")
+        st.write("")
+        html('<div class="td-section-title">Checked recommendations</div>')
+        verdict_css = {"correct": "bullish", "incorrect": "bearish", "inconclusive": "na"}
+        rows = []
+        for e in report["details"]:
+            curr = "₹" if e["ticker"].upper().endswith((".NS", ".BO")) else "$"
+            rows.append({
+                "Date": e["cached_at"][:10],
+                "Ticker": e["ticker"],
+                "Call": rec_pill(e["recommendation"]),
+                "Then": f"{curr}{e['baseline_price']:,.2f}",
+                "Now": f"{curr}{e['current_price']:,.2f}",
+                "Move": f'<span class="{"td-up" if e["pct_change"] >= 0 else "td-down"}">{e["pct_change"]:+.1f}%</span>',
+                "Result": f'<span class="td-tag {verdict_css[e["verdict"]]}">{e["verdict"].capitalize()}</span>',
+            })
+        html(table(rows, ["Date", "Ticker", "Call", "Then", "Now", "Move", "Result"],
+                   numeric=("Then", "Now", "Move"), raw=("Call", "Move", "Result"), scroll=True))
 
-        with st.expander(f"See all {report['total_checked']} checked recommendations"):
-            for entry in report["details"]:
-                icon = {"correct": "✅", "incorrect": "❌", "inconclusive": "➖"}[entry["verdict"]]
-                st.markdown(
-                    f"{icon} **{entry['ticker']}** — {entry['recommendation']} "
-                    f"on {entry['cached_at'][:10]}: "
-                    f"${entry['baseline_price']:.2f} → ${entry['current_price']:.2f} "
-                    f"({entry['pct_change']:+.1f}%)"
-                )
-
-        st.divider()
-        st.subheader("Is the confidence number actually meaningful?")
-        st.caption(
-            "The AI states a confidence level with every recommendation, but that's "
-            "the model's own judgment, not a calibrated statistic. This checks it "
-            "against real outcomes: when it says '90% confident,' is it actually "
-            "right 90% of the time?"
-        )
+        st.write("")
+        html('<div class="td-section-title">Does the confidence number mean anything?</div>')
+        st.caption("The AI states a confidence with every call. That is the model's own judgment, not a calibrated "
+                   "statistic, so this checks it against real outcomes.")
         calibration = accuracy_tracker.compute_calibration_report()
         if not calibration["buckets"]:
             st.caption("Not enough judged calls yet to check calibration.")
         else:
+            rows = []
             for b in calibration["buckets"]:
                 gap = b["gap"]
-                if gap < -10:
-                    verdict = "⚠️ Overconfident at this level"
-                elif gap > 10:
-                    verdict = "Underconfident at this level"
-                else:
-                    verdict = "Reasonably well-calibrated"
-                st.markdown(
-                    f"**{b['confidence_bucket']} confidence** (n={b['sample_size']}): "
-                    f"actually correct {b['actual_accuracy_pct']}% of the time — {verdict}"
-                )
+                verdict = ('<span class="td-tag bearish">Overconfident</span>' if gap < -10 else
+                           '<span class="td-tag neutral">Underconfident</span>' if gap > 10 else
+                           '<span class="td-tag bullish">Well calibrated</span>')
+                rows.append({"Stated confidence": b["confidence_bucket"], "Calls": b["sample_size"],
+                             "Actually correct": f"{b['actual_accuracy_pct']}%", "Verdict": verdict})
+            html(table(rows, ["Stated confidence", "Calls", "Actually correct", "Verdict"],
+                       numeric=("Calls", "Actually correct"), raw=("Verdict",)))
+    render_footer()
 
-# ── Render whatever the last completed analysis was ─────────────────────────
-# This runs on every rerun, including ones triggered by chart controls, so
-# those interactions redraw instantly from the stored result instead of
-# re-running the 5-subagent pipeline or losing the result entirely.
-elif st.session_state.last_result is not None:
+# ── Stock research and portfolio results, or the landing page ─────────────────
+elif st.session_state.last_result is not None and (
+        (mode == MODE_STOCK and st.session_state.last_mode == "single")
+        or (mode == MODE_PORTFOLIO and st.session_state.last_mode == "portfolio")):
     if st.session_state.last_mode == "single":
         render_single_stock_result(st.session_state.last_result)
     else:
         render_portfolio_result(st.session_state.last_result)
+    render_footer()
+elif mode == MODE_PORTFOLIO:
+    html('<div class="td-hero" style="margin-top:28px"><div class="td-eyebrow">Portfolio</div>'
+         '<h1>See every holding<br><em>at once.</em></h1>'
+         '<p class="lead">Enter up to five tickers and their weights in the sidebar. Each one gets the full '
+         'five-agent analysis, plus a read on how it fits the rest of your portfolio.</p></div>')
+    render_footer()
 else:
-    with st.container(border=True):
-        st.markdown("## Every angle. One clear call.")
-        st.markdown(
-            "Get a complete picture before you decide — fundamentals, technicals, "
-            "news, macro trends, and risk, all weighed together into a single "
-            "BUY, HOLD, or SELL you can actually act on."
-        )
-        st.caption("Enter a ticker in the sidebar and click **Run Analysis** to get started.")
-
-    # NOTE (not shown in UI): synthesis runs on Claude Sonnet with extended
-    # thinking, subagents on Claude Haiku, served via AWS Bedrock. Data
-    # sources: Yahoo Finance (price/fundamentals), SEC EDGAR (US filings),
-    # Tavily (live news search). See config.py and the study guide for detail.
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.markdown(metric_card("Coverage", "5 factors", "fundamentals to risk"), unsafe_allow_html=True)
-    with col2:
-        st.markdown(metric_card("Markets", "US + India", "NSE / BSE supported"), unsafe_allow_html=True)
-    with col3:
-        st.markdown(metric_card("Cost to try", "Free", "no signup required"), unsafe_allow_html=True)
+    render_landing()
+    render_footer()
