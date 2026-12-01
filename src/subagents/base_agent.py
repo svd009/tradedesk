@@ -226,4 +226,6 @@ class BaseAgent:
                         "error": f"Model returned valid JSON but not an object (got {type(parsed).__name__})"}
             return parsed
         except json.JSONDecodeError:
+            print(f"  [agents] {type(self).__name__} returned text that isn't valid JSON "
+                  f"({len(raw or '')} chars, ends with: {(raw or '')[-80:]!r})")
             return {"raw_output": raw, "parse_error": True}

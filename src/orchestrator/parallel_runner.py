@@ -75,6 +75,7 @@ def run_subagents_parallel(
             elapsed = round(time.time() - t0, 1)
             agent_timings["news"] = elapsed
             _update("SA1 NewsAgent", f"✗ {str(e)[:60]} ({elapsed}s)")
+            print(f"  [agents] SA1 NewsAgent failed after {elapsed}s: {type(e).__name__}: {str(e)[:300]}")
             return "news", {"agent": "news_sentiment", "error": str(e),
                             "sentiment_label": "NOT_AVAILABLE", "sentiment_score": None,
                             "_elapsed_seconds": elapsed}
@@ -93,6 +94,7 @@ def run_subagents_parallel(
             elapsed = round(time.time() - t0, 1)
             agent_timings["fundamentals"] = elapsed
             _update("SA2 FundamentalsAgent", f"✗ {str(e)[:60]} ({elapsed}s)")
+            print(f"  [agents] SA2 FundamentalsAgent failed after {elapsed}s: {type(e).__name__}: {str(e)[:300]}")
             return "fundamentals", {"agent": "fundamentals", "error": str(e),
                                     "fundamental_score": None, "valuation": "NOT_AVAILABLE",
                                     "_elapsed_seconds": elapsed}
@@ -111,6 +113,7 @@ def run_subagents_parallel(
             elapsed = round(time.time() - t0, 1)
             agent_timings["technical"] = elapsed
             _update("SA3 TechnicalAgent", f"✗ {str(e)[:60]} ({elapsed}s)")
+            print(f"  [agents] SA3 TechnicalAgent failed after {elapsed}s: {type(e).__name__}: {str(e)[:300]}")
             return "technical", {"agent": "technical", "error": str(e),
                                  "technical_signal": "NOT_AVAILABLE",
                                  "_elapsed_seconds": elapsed}
@@ -129,6 +132,7 @@ def run_subagents_parallel(
             elapsed = round(time.time() - t0, 1)
             agent_timings["macro"] = elapsed
             _update("SA4 MacroAgent", f"✗ {str(e)[:60]} ({elapsed}s)")
+            print(f"  [agents] SA4 MacroAgent failed after {elapsed}s: {type(e).__name__}: {str(e)[:300]}")
             return "macro", {"agent": "macro_sector", "error": str(e),
                              "macro_stance": "NOT_AVAILABLE",
                              "_elapsed_seconds": elapsed}
@@ -147,6 +151,7 @@ def run_subagents_parallel(
             elapsed = round(time.time() - t0, 1)
             agent_timings["risk"] = elapsed
             _update("SA5 RiskAgent", f"✗ {str(e)[:60]} ({elapsed}s)")
+            print(f"  [agents] SA5 RiskAgent failed after {elapsed}s: {type(e).__name__}: {str(e)[:300]}")
             return "risk", {"agent": "risk", "error": str(e),
                             "portfolio_fit": "NOT_AVAILABLE",
                             "_elapsed_seconds": elapsed}
@@ -192,6 +197,7 @@ def run_subagents_parallel(
             "_timed_out": True,
         }
         errors.append(f"{agent_key}: exceeded {SUBAGENT_BATCH_TIME_BUDGET_SECONDS}s time budget")
+        print(f"  [agents] {agent_key} timed out (over the {SUBAGENT_BATCH_TIME_BUDGET_SECONDS}s budget)")
 
     # wait=False: don't block returning to the caller on any straggler
     # thread finishing — that's the whole point of the time budget above.
