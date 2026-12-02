@@ -76,15 +76,25 @@ class NewsAgent(BaseAgent):
 
         name = company_name or ticker
         year = datetime.now().year  # keep searches current, not a hardcoded year
+        if ticker.upper().endswith((".NS", ".BO")):
+            # Indian stock: search by name (BSE tickers are numeric codes like
+            # 543210.BO, which match nothing), with Indian market wording.
+            symbol = ticker.rsplit(".", 1)[0]
+            tag = "" if symbol.isdigit() else f" {symbol}"
+            q1 = f"{name}{tag} share quarterly results news {year}"
+            q2 = f"{name} order book expansion outlook risks India {year}"
+        else:
+            q1 = f"{ticker} {name} earnings results analyst rating {year}"
+            q2 = f"{name} product announcement risk factors outlook {year}"
         user_message = f"""
 <task>Analyze the current news and sentiment environment for {name} ({ticker}).</task>
 
 <search_instructions>
 Call search_market_news exactly 2 times, no more — but make each query broad
 enough to surface multiple angles at once, don't narrow scope just to hit 2:
-1. "{ticker} {name} earnings results analyst rating {year}" (covers both
+1. "{q1}" (covers both
    quarterly results AND analyst upgrades/downgrades in one search)
-2. "{name} product announcement risk factors outlook {year}" (covers both
+2. "{q2}" (covers both
    strategic/product news AND risk factors in one search)
 
 Two searches, but the same four topics as before — earnings, analyst

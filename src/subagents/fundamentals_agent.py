@@ -27,6 +27,17 @@ Earnings quality: Has the company been beating or missing estimates consistently
 Reporting: Is the company filing on schedule with no regulatory concerns?
 </analysis_framework>
 
+<missing_data>
+Judge only the data the tools actually return. A null field means unknown,
+not bad: lower your confidence instead of calling the company weak, and
+never describe a metric as unavailable when the tool returned a value.
+If the result has a "data_note", those figures were computed from the
+company's reported financial statements and are reliable to use.
+Indian companies (tickers ending .NS or .BO) report to NSE/BSE and SEBI,
+not the US SEC, and often have little analyst coverage. Neither is a
+weakness or a risk in itself; do not list them as risks.
+</missing_data>
+
 <output_format>
 Return ONLY valid JSON with no markdown fences:
 {
@@ -38,7 +49,7 @@ Return ONLY valid JSON with no markdown fences:
   "growth_trajectory": "ACCELERATING | STABLE | DECELERATING | NEGATIVE",
   "key_strengths": ["list of 2-3 fundamental strengths"],
   "key_risks": ["list of 2-3 fundamental risks or red flags"],
-  "earnings_trend": "BEATING | IN_LINE | MISSING",
+  "earnings_trend": "BEATING | IN_LINE | MISSING | NOT_AVAILABLE",
   "sec_filing_status": "ON_SCHEDULE | REVIEW_NEEDED | NOT_AVAILABLE",
   "summary": "2-3 sentence plain English summary of fundamental health",
   "confidence": float between 0.0 and 1.0
@@ -55,13 +66,21 @@ class FundamentalsAgent(BaseAgent):
         if verbose:
             print(f"\n  [SA2 FundamentalsAgent] Analyzing fundamentals for {ticker}...")
 
+        if ticker.upper().endswith((".NS", ".BO")):
+            steps = f"""1. Call get_fundamentals("{ticker}") to retrieve all financial metrics (values in INR)
+2. Do NOT call get_sec_filings: this is an Indian listed company and does not
+   file with the US SEC. Set sec_filing_status to NOT_AVAILABLE, and do not
+   treat that, or thin analyst coverage, as a risk.
+3. Build the assessment from the financial figures returned"""
+        else:
+            steps = f"""1. Call get_fundamentals("{ticker}") to retrieve all financial metrics
+2. Call get_sec_filings("{ticker}") to assess reporting regularity
+3. Synthesize both into a structured fundamental assessment"""
         user_message = f"""
 <task>Perform a fundamental analysis of {ticker}.</task>
 
 <instructions>
-1. Call get_fundamentals("{ticker}") to retrieve all financial metrics
-2. Call get_sec_filings("{ticker}") to assess reporting regularity
-3. Synthesize both into a structured fundamental assessment
+{steps}
 
 Pay particular attention to:
 - Revenue and earnings growth rates

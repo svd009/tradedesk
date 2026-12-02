@@ -76,6 +76,11 @@ MISSING DATA:
   - If any subagent returned null/None values, treat that dimension as "data not available"
   - Reduce overall confidence proportionally to missing data
   - Do not hallucinate or assume values for missing data
+  - Indian stocks (tickers ending .NS or .BO) do not file with the US SEC and
+    often have little analyst coverage. That is normal for the market, not a
+    risk: never list "non-US listing", "no SEC filings" or "limited analyst
+    coverage" as a risk or a bear point. Weigh the financial figures that
+    are present instead.
 </conflict_resolution_framework>
 
 <output_format>

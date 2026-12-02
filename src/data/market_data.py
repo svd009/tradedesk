@@ -276,6 +276,123 @@ def _truncate_at_word(text: str, max_length: int) -> str:
     return truncated.rstrip(".,;: ") + "…"
 
 
+# ── Indian stocks and the financial-statement fallback ─────────────────────
+def is_indian_ticker(ticker: str) -> bool:
+    return (ticker or "").upper().endswith((".NS", ".BO"))
+
+
+_NAME_BY_TICKER = None
+
+
+def _directory_name(ticker: str):
+    """Company name from the stock directory, for tickers Yahoo has no name for."""
+    global _NAME_BY_TICKER
+    if _NAME_BY_TICKER is None:
+        try:
+            from src.data.ticker_directory import COMPANY_TO_TICKER
+            _NAME_BY_TICKER = {t: n for n, t in COMPANY_TO_TICKER.items()}
+        except Exception:
+            _NAME_BY_TICKER = {}
+    return _NAME_BY_TICKER.get(ticker)
+
+
+_CORE_FIELDS = ("pe_ratio", "price_to_book", "price_to_sales", "revenue_growth_yoy",
+                "earnings_growth_yoy", "gross_margin", "operating_margin", "profit_margin",
+                "return_on_equity", "return_on_assets", "debt_to_equity", "current_ratio",
+                "free_cash_flow_b", "market_cap_b")
+
+
+def _stmt(df, names, col: int = 0):
+    """One value from a yfinance statement table (rows = line items, columns = periods, newest first)."""
+    if df is None or getattr(df, "empty", True) or col >= len(df.columns):
+        return None
+    for name in names:
+        if name in df.index:
+            v = df.loc[name]
+            v = v.iloc[0] if isinstance(v, pd.DataFrame) else v
+            v = v.iloc[col]
+            if v is not None and not pd.isna(v):
+                return float(v)
+    return None
+
+
+def _ttm(qdf, names):
+    """Sum of the last 4 quarters, or None if any quarter is missing."""
+    vals = [_stmt(qdf, names, c) for c in range(4)]
+    return sum(vals) if all(v is not None for v in vals) else None
+
+
+def _fill_from_statements(stock, info: dict, out: dict) -> None:
+    """
+    Yahoo's summary data (stock.info) is often empty for smaller companies,
+    especially Indian small and micro caps, while their annual and quarterly
+    financial statements are still there. This fills any missing core
+    metrics from those statements, using the same definitions Yahoo uses
+    (debt/equity as a percent, margins and growth as fractions).
+    Only fields that are still missing are filled; nothing is overwritten.
+    """
+    if sum(out.get(f) is None for f in _CORE_FIELDS) < 3:
+        return
+    try:
+        inc, qinc = stock.income_stmt, stock.quarterly_income_stmt
+        bal, cf = stock.balance_sheet, stock.cashflow
+    except Exception:
+        return
+    REV, NI = ["Total Revenue", "Operating Revenue"], ["Net Income", "Net Income Common Stockholders"]
+    EQ = ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"]
+
+    rev0, rev1 = _stmt(inc, REV, 0), _stmt(inc, REV, 1)
+    ni0, ni1 = _stmt(inc, NI, 0), _stmt(inc, NI, 1)
+    rev_ttm, ni_ttm = _ttm(qinc, REV) or rev0, _ttm(qinc, NI) or ni0
+    gp, oi = _stmt(inc, ["Gross Profit"]), _stmt(inc, ["Operating Income", "EBIT"])
+    equity, assets = _stmt(bal, EQ), _stmt(bal, ["Total Assets"])
+    debt = _stmt(bal, ["Total Debt"])
+    ca, cl = _stmt(bal, ["Current Assets"]), _stmt(bal, ["Current Liabilities"])
+    fcf = _stmt(cf, ["Free Cash Flow"])
+    if fcf is None:
+        ocf, capex = _stmt(cf, ["Operating Cash Flow"]), _stmt(cf, ["Capital Expenditure"])
+        fcf = ocf + capex if ocf is not None and capex is not None else None
+
+    mcap = info.get("marketCap")
+    if not mcap:
+        try:
+            mcap = stock.fast_info.get("market_cap") or stock.fast_info.get("marketCap")
+        except Exception:
+            mcap = None
+    if not mcap:
+        shares = _stmt(bal, ["Ordinary Shares Number", "Share Issued"])
+        price = info.get("currentPrice") or info.get("regularMarketPrice")
+        mcap = shares * price if shares and price else None
+    # Price ratios need the statements and the share price in the same
+    # currency (true for Indian stocks; some US-listed ADRs report in another).
+    same_ccy = info.get("financialCurrency") in (None, info.get("currency"))
+
+    calc = {
+        "market_cap_b": round(mcap / 1e9, 4) if mcap else None,
+        "revenue_growth_yoy": (rev0 / rev1 - 1) if rev0 and rev1 and rev1 > 0 else None,
+        "earnings_growth_yoy": ((ni0 - ni1) / abs(ni1)) if ni0 is not None and ni1 else None,
+        "gross_margin": (gp / rev0) if gp is not None and rev0 else None,
+        "operating_margin": (oi / rev0) if oi is not None and rev0 else None,
+        "profit_margin": (ni_ttm / rev_ttm) if ni_ttm is not None and rev_ttm else None,
+        "return_on_equity": (ni_ttm / equity) if ni_ttm is not None and equity and equity > 0 else None,
+        "return_on_assets": (ni_ttm / assets) if ni_ttm is not None and assets else None,
+        "debt_to_equity": (debt / equity * 100) if debt is not None and equity and equity > 0 else None,
+        "current_ratio": (ca / cl) if ca and cl else None,
+        "free_cash_flow_b": round(fcf / 1e9, 2) if fcf is not None else None,
+        "pe_ratio": (mcap / ni_ttm) if same_ccy and mcap and ni_ttm and ni_ttm > 0 else None,
+        "price_to_book": (mcap / equity) if same_ccy and mcap and equity and equity > 0 else None,
+        "price_to_sales": (mcap / rev_ttm) if same_ccy and mcap and rev_ttm else None,
+    }
+    filled = []
+    for key, value in calc.items():
+        if out.get(key) is None and value is not None:
+            out[key] = round(value, 4) if isinstance(value, float) and key != "market_cap_b" else value
+            filled.append(key)
+    if filled:
+        out["data_note"] = ("Yahoo's summary ratios were missing, so these were computed from the "
+                            "company's reported financial statements: " + ", ".join(filled))
+
+
 def _fetch_fundamentals(ticker: str) -> dict:
     try:
         stock = yf.Ticker(ticker)
@@ -304,12 +421,14 @@ def _fetch_fundamentals(ticker: str) -> dict:
                     "surprise_pct": surprise,
                 })
 
-        return {
+        result = {
             "ticker": ticker,
-            "company_name": info.get("longName", ticker),
+            "market": "India" if is_indian_ticker(ticker) else "US",
+            "currency": info.get("currency") or ("INR" if is_indian_ticker(ticker) else "USD"),
+            "company_name": info.get("longName") or info.get("shortName") or _directory_name(ticker) or ticker,
             "sector": info.get("sector", "Unknown"),
             "industry": info.get("industry", "Unknown"),
-            "market_cap_b": round(info.get("marketCap", 0) / 1e9, 2),
+            "market_cap_b": round(info["marketCap"] / 1e9, 4) if info.get("marketCap") else None,
             "pe_ratio": info.get("trailingPE"),
             "forward_pe": info.get("forwardPE"),
             "peg_ratio": info.get("pegRatio") or info.get("trailingPegRatio"),
@@ -338,6 +457,8 @@ def _fetch_fundamentals(ticker: str) -> dict:
             "business_summary": _truncate_at_word(info.get("longBusinessSummary", ""), 1200),
             "error": None,
         }
+        _fill_from_statements(stock, info, result)
+        return result
 
     except Exception as e:
         return {"ticker": ticker, "error": str(e)}
@@ -345,47 +466,61 @@ def _fetch_fundamentals(ticker: str) -> dict:
 
 def get_sector_performance(ticker: str) -> dict:
     """
-    Get the ticker's sector ETF performance as a macro context proxy.
-    Maps common sectors to their representative ETF for comparison.
+    Compare the stock with its sector benchmark and the broad market over
+    90 days. US stocks use the SPDR sector ETFs and the S&P 500 (SPY);
+    Indian stocks use the NIFTY sectoral indices and the NIFTY 50.
     """
-    sector_etfs = {
-        "Technology": "XLK",
-        "Financial Services": "XLF",
-        "Healthcare": "XLV",
-        "Consumer Cyclical": "XLY",
-        "Consumer Defensive": "XLP",
-        "Energy": "XLE",
-        "Industrials": "XLI",
-        "Basic Materials": "XLB",
-        "Real Estate": "XLRE",
-        "Utilities": "XLU",
-        "Communication Services": "XLC",
+    us_sectors = {
+        "Technology": "XLK", "Financial Services": "XLF", "Healthcare": "XLV",
+        "Consumer Cyclical": "XLY", "Consumer Defensive": "XLP", "Energy": "XLE",
+        "Industrials": "XLI", "Basic Materials": "XLB", "Real Estate": "XLRE",
+        "Utilities": "XLU", "Communication Services": "XLC",
+    }
+    india_sectors = {
+        "Technology": ("^CNXIT", "NIFTY IT"), "Financial Services": ("NIFTY_FIN_SERVICE.NS", "NIFTY Financial Services"),
+        "Healthcare": ("^CNXPHARMA", "NIFTY Pharma"), "Consumer Cyclical": ("^CNXAUTO", "NIFTY Auto"),
+        "Consumer Defensive": ("^CNXFMCG", "NIFTY FMCG"), "Energy": ("^CNXENERGY", "NIFTY Energy"),
+        "Industrials": ("^CNXINFRA", "NIFTY Infrastructure"), "Basic Materials": ("^CNXMETAL", "NIFTY Metal"),
+        "Real Estate": ("^CNXREALTY", "NIFTY Realty"), "Utilities": ("^CNXENERGY", "NIFTY Energy"),
+        "Communication Services": ("^CNXMEDIA", "NIFTY Media"),
     }
 
     try:
         stock = yf.Ticker(ticker)
-        sector = stock.info.get("sector", "")
-        etf = sector_etfs.get(sector, "SPY")  # fallback to S&P 500
+        sector = stock.info.get("sector", "") or ""
+        india = is_indian_ticker(ticker)
+        if india:
+            market, market_name = "^NSEI", "NIFTY 50"
+            etf, etf_name = india_sectors.get(sector, (market, market_name))
+        else:
+            market, market_name = "SPY", "S&P 500"
+            etf = us_sectors.get(sector, "SPY")
+            etf_name = f"{sector} sector ETF" if etf != "SPY" else market_name
 
-        # Compare ticker vs sector ETF vs SPY over 3 months
         end = datetime.now()
         start = end - timedelta(days=90)
-
         results = {}
-        for symbol in [ticker, etf, "SPY"]:
-            hist = yf.Ticker(symbol).history(start=start, end=end)
+        for symbol in dict.fromkeys([ticker, etf, market]):  # no duplicate fetches
+            try:
+                hist = yf.Ticker(symbol).history(start=start, end=end)
+            except Exception:
+                continue
             if not hist.empty:
-                perf = ((hist["Close"].iloc[-1] - hist["Close"].iloc[0])
-                        / hist["Close"].iloc[0]) * 100
+                perf = ((hist["Close"].iloc[-1] - hist["Close"].iloc[0]) / hist["Close"].iloc[0]) * 100
                 results[symbol] = round(perf, 2)
 
+        own = results.get(ticker)
         return {
             "ticker": ticker,
+            "market": "India" if india else "US",
             "sector": sector,
             "sector_etf": etf,
+            "sector_benchmark_name": etf_name,
+            "market_benchmark": market,
+            "market_benchmark_name": market_name,
             "performance_90d": results,
-            "outperforming_sector": results.get(ticker, 0) > results.get(etf, 0),
-            "outperforming_market": results.get(ticker, 0) > results.get("SPY", 0),
+            "outperforming_sector": (own > results[etf]) if own is not None and etf in results else None,
+            "outperforming_market": (own > results[market]) if own is not None and market in results else None,
             "error": None,
         }
 

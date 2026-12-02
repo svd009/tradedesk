@@ -139,6 +139,19 @@ html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
 [data-testid="stSidebarHeader"] {{ padding-bottom: 0; }}
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{ color: {t['muted']} !important; }}
 [data-testid="stSidebarCollapseButton"] svg, [data-testid="stExpandSidebarButton"] svg {{ color: {t['muted']}; }}
+/* Sidebar open/close arrows are an icon font, not an SVG: theme them too,
+   so the ">>" that brings the sidebar back stays visible in dark mode. */
+[data-testid="stExpandSidebarButton"] [data-testid="stIconMaterial"],
+[data-testid="stSidebarCollapseButton"] [data-testid="stIconMaterial"],
+[data-testid="stExpandSidebarButton"] span, [data-testid="stSidebarCollapseButton"] span {{
+    color: {t['text']} !important;
+}}
+[data-testid="stExpandSidebarButton"] {{
+    background: {t['surface']} !important; border: 1px solid {t['border']} !important;
+    border-radius: 10px !important;
+}}
+[data-testid="stExpandSidebarButton"]:hover {{ border-color: {t['accent']} !important; }}
+[data-testid="stExpandSidebarButton"]:hover [data-testid="stIconMaterial"] {{ color: {t['accent']} !important; }}
 
 .td-brand {{ display:flex; align-items:center; gap:10px; margin: 0 0 22px 0; }}
 .td-brand-mark {{

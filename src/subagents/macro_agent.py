@@ -61,14 +61,23 @@ class MacroAgent(BaseAgent):
 
         name = company_name or ticker
         year = datetime.now().year  # keep searches current, not a hardcoded year
+        if ticker.upper().endswith((".NS", ".BO")):
+            # Indian stock: Indian benchmarks (the tool returns NIFTY indices)
+            # and Indian macro drivers, not the US Fed or S&P 500.
+            searches = (f'   - Search: "{name} sector outlook India {year}"\n'
+                        f'   - Search: "India economy RBI interest rates inflation rupee market outlook {year}"\n'
+                        "   Judge this as an Indian stock: RBI policy, inflation, the rupee, government\n"
+                        "   policy and domestic demand matter more than the US Fed.")
+        else:
+            searches = (f'   - Search: "current macro environment {ticker} sector outlook {year}"\n'
+                        f'   - Search: "{name} competitive landscape sector trends {year}"')
         user_message = f"""
 <task>Assess the macro and sector environment for {name} ({ticker}).</task>
 
 <instructions>
 1. Call get_sector_comparison("{ticker}") to get relative performance data
 2. Call search_market_news to assess current macro environment relevant to this company:
-   - Search: "current macro environment {ticker} sector outlook {year}"
-   - Search: "{name} competitive landscape sector trends {year}"
+{searches}
 3. Identify specific tailwinds and headwinds for this company given macro conditions
 </instructions>
 
