@@ -331,7 +331,7 @@ def _fill_from_statements(stock, info: dict, out: dict) -> None:
     (debt/equity as a percent, margins and growth as fractions).
     Only fields that are still missing are filled; nothing is overwritten.
     """
-    if sum(out.get(f) is None for f in _CORE_FIELDS) < 3:
+    if not any(out.get(f) is None for f in _CORE_FIELDS):
         return
     try:
         inc, qinc = stock.income_stmt, stock.quarterly_income_stmt
@@ -391,6 +391,77 @@ def _fill_from_statements(stock, info: dict, out: dict) -> None:
     if filled:
         out["data_note"] = ("Yahoo's summary ratios were missing, so these were computed from the "
                             "company's reported financial statements: " + ", ".join(filled))
+
+
+def _price_now(stock, info: dict):
+    p = info.get("currentPrice") or info.get("regularMarketPrice")
+    if not p:
+        try:
+            p = stock.fast_info.get("last_price") or stock.fast_info.get("lastPrice")
+        except Exception:
+            p = None
+    return float(p) if p else None
+
+
+def _fill_valuation_extras(stock, info: dict, out: dict) -> None:
+    """
+    Forward P/E, PEG and dividend yield, computed when Yahoo's summary
+    leaves them empty. Yahoo no longer publishes "pegRatio", and the
+    summary is often partial for Indian stocks and on cloud servers, so
+    these are worked out from more dependable Yahoo data instead:
+      - forward P/E = price / analysts' EPS estimate (next year, else this year)
+      - PEG         = P/E / expected EPS growth in % (analysts' next-year
+                      growth, else trailing earnings growth); only when
+                      growth is above 5%, where the ratio means something
+      - dividend    = dividends paid in the last 12 months / price
+                      (a company that paid none gets 0, shown as "None")
+    """
+    filled = []
+    price = None
+
+    if out.get("forward_pe") is None or out.get("peg_ratio") is None:
+        est = None
+        try:
+            est = stock.earnings_estimate
+        except Exception:
+            est = None
+        eps_fwd, growth_fwd = None, None
+        if est is not None and not getattr(est, "empty", True):
+            for period in ("+1y", "0y"):
+                if period in est.index and "avg" in est.columns and pd.notna(est.loc[period, "avg"]):
+                    eps_fwd = float(est.loc[period, "avg"])
+                    if "growth" in est.columns and pd.notna(est.loc[period, "growth"]):
+                        growth_fwd = float(est.loc[period, "growth"])
+                    break
+        if eps_fwd is None and info.get("forwardEps"):
+            eps_fwd = float(info["forwardEps"])
+
+        if out.get("forward_pe") is None and eps_fwd and eps_fwd > 0:
+            price = price or _price_now(stock, info)
+            if price:
+                out["forward_pe"] = round(price / eps_fwd, 2)
+                filled.append("forward P/E (price / analyst EPS estimate)")
+
+        if out.get("peg_ratio") is None:
+            pe = out.get("pe_ratio")
+            growth = growth_fwd if growth_fwd is not None else out.get("earnings_growth_yoy")
+            if isinstance(pe, (int, float)) and pe > 0 and isinstance(growth, (int, float)) and growth > 0.05:
+                out["peg_ratio"] = round(pe / (growth * 100), 2)
+                filled.append("PEG (P/E / " + ("expected" if growth_fwd is not None else "past") + " EPS growth)")
+
+    if out.get("dividend_yield") is None:
+        try:
+            divs = stock.get_dividends(period="1y")
+            price = price or _price_now(stock, info)
+            if price and divs is not None:
+                out["dividend_yield"] = round(float(divs.sum()) / price, 6) if len(divs) else 0.0
+                filled.append("dividend yield (last 12 months of dividends)")
+        except Exception:
+            pass
+
+    if filled:
+        note = "Computed by TradeDesk: " + "; ".join(filled)
+        out["data_note"] = (out["data_note"] + " | " + note) if out.get("data_note") else note
 
 
 def _fetch_fundamentals(ticker: str) -> dict:
@@ -458,6 +529,7 @@ def _fetch_fundamentals(ticker: str) -> dict:
             "error": None,
         }
         _fill_from_statements(stock, info, result)
+        _fill_valuation_extras(stock, info, result)
         return result
 
     except Exception as e:

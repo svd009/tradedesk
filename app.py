@@ -432,6 +432,9 @@ def render_quarterly_and_fundamentals(ticker: str, currency: str = "$"):
         ("Dividend yield", _yield(fund.get("dividend_yield"))),
     ]
     html(stats_grid(metrics, columns=4))
+    st.caption("N/A means the data source has no figure for this company. Forward P/E needs analyst "
+               "estimates, which many smaller companies don't have. Where Yahoo's summary was blank, "
+               "TradeDesk computes ratios from the company's reported financial statements.")
 
 
 _AGENT_KEYS = ["news", "fundamentals", "technical", "macro", "risk"]
