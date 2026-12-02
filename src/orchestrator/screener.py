@@ -45,7 +45,7 @@ from src.orchestrator import storage
 from src.orchestrator.analysis_cache import _current_window
 from src.data.market_data import get_price_history, get_fundamentals
 from src.data.technical_indicators import run_full_technical_analysis
-from src.data.ticker_directory import COMPANY_TO_TICKER
+from src.data.ticker_directory import SCREENER_UNIVERSE
 
 _BUILD_MAX_WORKERS = 5  # deliberately conservative — see module docstring
 _build_lock = threading.Lock()
@@ -94,7 +94,7 @@ def build_screener_snapshot(progress_callback=None) -> list:
     tickers that failed to fetch are simply excluded.
     """
     rows = []
-    universe = list(COMPANY_TO_TICKER.items())
+    universe = list(SCREENER_UNIVERSE.items())
     total = len(universe)
     completed = 0
 

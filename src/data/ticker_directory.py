@@ -39,7 +39,9 @@ entries as needed. Re-pull the source lists periodically (listings
 change daily) rather than hand-editing entries where possible.
 """
 
-COMPANY_TO_TICKER = {
+import re
+
+_LEGACY_COMPANY_TO_TICKER = {
     "1-800-FLOWERS.COM Inc.": "FLWS",
     "10x Genomics Inc. Class A": "TXG",
     "111 Inc. American Depositary Shares": "YI",
@@ -5827,6 +5829,78 @@ COMPANY_TO_TICKER = {
     "uniQure N.V.": "QURE",
     "vTv Therapeutics Inc. Class A": "VTVT",
 }
+
+
+# ── Full directory from data/ticker_directory.csv ──────────────────────────
+# Built by scripts/build_ticker_directory.py from the exchanges' official
+# lists: every NSE (main board and SME) and BSE-only stock, plus US NASDAQ,
+# NYSE and AMEX common stock. The dict above is only a fallback for when
+# that file is missing.
+import csv as _csv
+import os as _os
+
+_CSV_PATH = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))),
+                          "data", "ticker_directory.csv")
+
+
+def _load_directory():
+    mapping, exchange = {}, {}
+    if _os.path.exists(_CSV_PATH):
+        with open(_CSV_PATH, newline="", encoding="utf-8") as f:
+            for row in _csv.DictReader(f):
+                name, ticker, exch = row["name"].strip(), row["ticker"].strip(), row["exchange"].strip()
+                if not name or not ticker:
+                    continue
+                # Same company name on two listings: keep both, labelled.
+                key = name if name not in mapping or mapping[name] == ticker else f"{name} ({exch})"
+                mapping[key] = ticker
+                exchange[ticker] = exch
+    if not mapping:
+        mapping = {n: t for n, t in _LEGACY_COMPANY_TO_TICKER.items() if "^" not in t}
+        exchange = {t: ("NSE" if t.endswith(".NS") else "BSE" if t.endswith(".BO") else "US") for t in mapping.values()}
+    return mapping, exchange
+
+
+COMPANY_TO_TICKER, TICKER_EXCHANGE = _load_directory()
+
+# The daily Screener job fetches data for every stock it covers, so it
+# stays on US and NSE main-board stocks; BSE-only and SME micro-caps are
+# searchable and analyzable, just not pre-screened.
+SCREENER_UNIVERSE = {n: t for n, t in COMPANY_TO_TICKER.items()
+                     if TICKER_EXCHANGE.get(t) not in ("BSE", "NSE SME")}
+
+_KNOWN_TICKERS = set(COMPANY_TO_TICKER.values())
+_SUFFIXES = re.compile(r"^the\b|\b(limited|ltd|inc|incorporated|corporation|corp|company|co|plc|class [a-z]|pbc)\b\.?", re.I)
+
+
+def resolve_company_name(text: str):
+    """
+    Turn a company name typed into the ticker box ("Tata Power") into its
+    ticker. Returns None when the text is already a known ticker, or when
+    no single company clearly matches, so real tickers are never hijacked.
+    """
+    text = (text or "").strip()
+    if not text or text.upper() in _KNOWN_TICKERS or "." in text:
+        return None
+    short_word = " " not in text and len(text) < 6  # could be a ticker: exact names only
+    q = " ".join(re.sub(r"[^a-z0-9 ]+", " ", _SUFFIXES.sub(" ", text.lower())).split())
+    if not q:
+        return None
+    exact, starts = [], []
+    for name, ticker in COMPANY_TO_TICKER.items():
+        n = " ".join(re.sub(r"[^a-z0-9 ]+", " ", _SUFFIXES.sub(" ", name.lower())).split())
+        if n == q:
+            exact.append((name, ticker))
+        elif n.startswith(q + " ") or n.startswith(q):
+            starts.append((name, ticker))
+    for group in ((exact,) if short_word else (exact, starts)):
+        if len(group) == 1:
+            return group[0]
+        if len(group) > 1:
+            # Prefer NSE, then US, then BSE; then the shortest name.
+            rank = {"NSE": 0, "NASDAQ": 1, "NYSE": 1, "AMEX": 1, "US": 1, "NSE SME": 2, "BSE": 3}
+            return sorted(group, key=lambda g: (rank.get(TICKER_EXCHANGE.get(g[1]), 4), len(g[0])))[0]
+    return None
 
 
 def search_companies(query: str, limit: int = 20) -> dict:

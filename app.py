@@ -39,7 +39,7 @@ from src.orchestrator.rate_limiter import get_user_bucket
 from src.data.market_data import get_price_history, get_fundamentals, get_intraday_history
 from src.data.scorecard import compute_scorecard, compute_reverse_fair_value
 from src.data.peer_comparison import build_peer_comparison
-from src.data.ticker_directory import COMPANY_TO_TICKER
+from src.data.ticker_directory import COMPANY_TO_TICKER, resolve_company_name
 from src.data.technical_indicators import run_full_technical_analysis
 from config import SHOW_UPDATED_TIME
 from config import DEMO_PORTFOLIO, PRICE_HISTORY_DAYS, RATE_LIMIT_BUCKET_CAPACITY, RATE_LIMIT_REFILL_SECONDS_PER_TOKEN
@@ -812,6 +812,12 @@ if run_button or st.session_state.pop("auto_run_requested", False):
         if not ticker_input:
             st.error("Please enter a ticker symbol.")
             st.stop()
+        # A company name typed into the ticker box ("Tata Power", "Anthropic")
+        # is turned into its ticker; real tickers are left untouched.
+        _resolved = resolve_company_name(ticker_input)
+        if _resolved:
+            st.caption(f"Showing {_resolved[0]} ({_resolved[1]})")
+            ticker_input = _resolved[1]
         if not is_supported_ticker(ticker_input):
             st.error(
                 "TradeDesk supports **US** stocks (e.g. `AAPL`, `NVDA`) and **Indian** stocks on "
